@@ -1,0 +1,589 @@
+import type { OrcaWorkerApi } from 'orca/worker'
+import type {
+  AgyAccountStatus,
+  AgyPrepareLoginResult,
+  AgyProfileQuotaCache,
+  AgyQuotaReading,
+  AgyQuotaSnapshot,
+  AgySaveProfileResult,
+  AgySwitchResult,
+  CsvExportResult,
+  LedgerQuery,
+  LedgerResponse,
+  LedgerUpdatedEvent,
+  PeriodPreset,
+  PluginConfig,
+  RefreshResult,
+  ScanStats,
+  UsageRecord,
+} from './protocol.ts'
+import './protocol.ts'
+import {
+  getAgyAccountStatus,
+  prepareAgyNewLogin,
+  readTokenIdentityFromLogs,
+  removeAgyProfile,
+  saveActiveAgyProfile,
+  switchAgyAccount,
+} from './core/agy-account.ts'
+import {
+  fetchAgyQuota,
+  statusBarQuotaText,
+  statusBarQuotaTone,
+  summarizeAgyQuota,
+  toProfileQuotaCache,
+} from './core/agy-quota.ts'
+import { serializeLedgerCsv } from './core/csv.ts'
+import { filterMatchingRecords, queryLedger } from './core/ledger.ts'
+import { allTokensOf } from './core/metrics.ts'
+import { priceCall } from './core/pricing.ts'
+import { LocalLogScanner } from './parsers/index.ts'
+
+const DEFAULT_CONFIG: PluginConfig = {
+  defaultPeriod: 'today',
+  refreshIntervalSec: 600,
+  currency: 'USD',
+  cnyRate: 7.2,
+  inUncached: false,
+  scanWsl: true,
+  extraLogDirs: '',
+  agyPath: 'agy',
+}
+
+const MIN_AUTO_RESCAN_MS = 2000
+const MAX_CSV_BYTES = 900_000
+const MAX_TOOLTIP_LENGTH = 256
+const QUOTA_CACHE_KEY = 'agy.quota.cache.v1'
+const ACCOUNT_QUOTAS_CACHE_KEY = 'agy.accountQuotas.v1'
+
+function formatCompactCount(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0'
+  if (n >= 1e9) return `${(n / 1e9).toFixed(n >= 1e10 ? 1 : 2)}B`
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n >= 1e7 ? 1 : 2)}M`
+  if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e4 ? 1 : 1)}K`
+  return String(Math.round(n))
+}
+
+function formatStatusCost(usd: number, cfg: PluginConfig): string {
+  const val = cfg.currency === 'CNY' ? usd * cfg.cnyRate : usd
+  const sym = cfg.currency === 'CNY' ? '¥' : '$'
+  if (val <= 0) return `${sym}0`
+  if (val < 0.01) return `${sym}${val.toFixed(4)}`
+  if (val < 10) return `${sym}${val.toFixed(2)}`
+  return `${sym}${val.toFixed(1)}`
+}
+
+function parseConfig(raw: Record<string, unknown>): PluginConfig {
+  const period = raw.defaultPeriod
+  const defaultPeriod: PeriodPreset =
+    period === 'today' || period === '7d' || period === '30d' || period === 'all' ? period : DEFAULT_CONFIG.defaultPeriod
+  const refreshIntervalSec =
+    typeof raw.refreshIntervalSec === 'number' && Number.isFinite(raw.refreshIntervalSec)
+      ? Math.max(0, Math.min(3600, Math.round(raw.refreshIntervalSec)))
+      : DEFAULT_CONFIG.refreshIntervalSec
+  const currency = raw.currency === 'CNY' ? 'CNY' : 'USD'
+  const cnyRate =
+    typeof raw.cnyRate === 'number' && Number.isFinite(raw.cnyRate) && raw.cnyRate >= 1 && raw.cnyRate <= 20
+      ? raw.cnyRate
+      : DEFAULT_CONFIG.cnyRate
+  const inUncached = typeof raw.inUncached === 'boolean' ? raw.inUncached : DEFAULT_CONFIG.inUncached
+  const scanWsl = typeof raw.scanWsl === 'boolean' ? raw.scanWsl : DEFAULT_CONFIG.scanWsl
+  const extraLogDirs = typeof raw.extraLogDirs === 'string' ? raw.extraLogDirs : DEFAULT_CONFIG.extraLogDirs
+  const agyPath = typeof raw.agyPath === 'string' && raw.agyPath.trim() ? raw.agyPath.trim() : DEFAULT_CONFIG.agyPath
+  return { defaultPeriod, refreshIntervalSec, currency, cnyRate, inUncached, scanWsl, extraLogDirs, agyPath }
+}
+
+function clampTooltip(text: string): string {
+  if (text.length <= MAX_TOOLTIP_LENGTH) return text
+  return `${text.slice(0, MAX_TOOLTIP_LENGTH - 1).trimEnd()}…`
+}
+
+function toPureJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let initTimer: ReturnType<typeof setTimeout> | null = null
+let activeDisposables: { dispose(): void }[] = []
+
+export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  const scanner = new LocalLogScanner()
+  let config: PluginConfig = { ...DEFAULT_CONFIG }
+  let records: UsageRecord[] = []
+  let scanStats: ScanStats = {
+    filesScanned: 0,
+    filesCached: 0,
+    totalRecords: 0,
+    lastScanAt: 0,
+    scanDurationMs: 0,
+    agentsFound: [],
+  }
+  let lastStatusSignature = ''
+  let quotaSnapshot: AgyQuotaSnapshot = { reading: null, updatedAt: 0, error: null }
+  let quotaInflight: Promise<AgyQuotaSnapshot> | null = null
+  let accountQuotas: Record<string, AgyProfileQuotaCache> = {}
+  let activeAccountEmail: string | null = null
+  let lastAccountStatus: AgyAccountStatus | null = null
+
+  async function persistAccountQuotas(): Promise<void> {
+    try {
+      await orca.storage.set(ACCOUNT_QUOTAS_CACHE_KEY, toPureJson(accountQuotas) as unknown as Record<string, never>)
+    } catch {
+      // Ignore storage write issues
+    }
+  }
+
+  function recordAccountQuota(
+    email: string | null | undefined,
+    reading: AgyQuotaReading | null | undefined,
+    updatedAt = Date.now(),
+  ): boolean {
+    const norm = email?.trim().toLowerCase()
+    if (!norm || !reading || !reading.groups.length) return false
+    accountQuotas[norm] = toProfileQuotaCache(reading, updatedAt)
+    void persistAccountQuotas()
+    return true
+  }
+
+  function enrichAccountStatus(st: AgyAccountStatus): AgyAccountStatus {
+    const active = st.tokenEmail || st.uiLabelEmail || null
+    if (active) activeAccountEmail = active
+    if (st.activeCredPresent && st.tokenEmail && quotaSnapshot.reading && !accountQuotas[st.tokenEmail]) {
+      recordAccountQuota(st.tokenEmail, quotaSnapshot.reading, quotaSnapshot.updatedAt || Date.now())
+    }
+    const enriched: AgyAccountStatus = {
+      ...st,
+      profiles: st.profiles.map((p) => {
+        const q = accountQuotas[p.email]
+        return q ? { ...p, lastQuota: q } : p
+      }),
+    }
+    lastAccountStatus = enriched
+    return enriched
+  }
+
+  async function restoreCachedQuota(): Promise<void> {
+    try {
+      const [saved, savedMap] = await Promise.all([
+        orca.storage.get(QUOTA_CACHE_KEY),
+        orca.storage.get(ACCOUNT_QUOTAS_CACHE_KEY),
+      ])
+      if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+        const s = saved as unknown as Partial<AgyQuotaSnapshot>
+        if (s.reading && typeof s.updatedAt === 'number') {
+          quotaSnapshot = {
+            reading: s.reading,
+            updatedAt: s.updatedAt,
+            error: null,
+          }
+        }
+      }
+      if (savedMap && typeof savedMap === 'object' && !Array.isArray(savedMap)) {
+        const out: Record<string, AgyProfileQuotaCache> = {}
+        for (const [k, v] of Object.entries(savedMap as Record<string, unknown>)) {
+          if (!v || typeof v !== 'object' || Array.isArray(v)) continue
+          const entry = v as Partial<AgyProfileQuotaCache>
+          if (Array.isArray(entry.buckets) && typeof entry.updatedAt === 'number') {
+            out[k.trim().toLowerCase()] = {
+              buckets: entry.buckets,
+              updatedAt: entry.updatedAt,
+            }
+          }
+        }
+        accountQuotas = out
+      }
+    } catch {
+      // Ignore storage read issues
+    }
+  }
+
+  async function refreshAgyQuota(): Promise<AgyQuotaSnapshot> {
+    if (quotaInflight) return quotaInflight
+    const run = (async () => {
+      const probeStart = Date.now() - 2000
+      const res = await fetchAgyQuota(config.agyPath)
+      if (res.ok) {
+        const now = Date.now()
+        quotaSnapshot = {
+          reading: res.reading,
+          updatedAt: now,
+          error: null,
+        }
+        try {
+          await orca.storage.set(QUOTA_CACHE_KEY, toPureJson(quotaSnapshot) as unknown as Record<string, never>)
+        } catch {
+          // ignore
+        }
+        const liveEmail =
+          readTokenIdentityFromLogs(probeStart)?.email || activeAccountEmail || readTokenIdentityFromLogs(0)?.email
+        if (liveEmail && recordAccountQuota(liveEmail, res.reading, now) && lastAccountStatus) {
+          orca.panels.post('accounts.updated', toPureJson(enrichAccountStatus(lastAccountStatus)))
+        }
+      } else {
+        quotaSnapshot = {
+          reading: quotaSnapshot.reading,
+          updatedAt: quotaSnapshot.updatedAt || Date.now(),
+          error: res.error,
+        }
+      }
+      const clean = toPureJson(quotaSnapshot)
+      orca.panels.post('quota.updated', clean)
+      void updateStatusBar(false)
+      return clean
+    })()
+    quotaInflight = run
+    try {
+      return await run
+    } finally {
+      quotaInflight = null
+    }
+  }
+
+  async function loadConfig(): Promise<PluginConfig> {
+    try {
+      const raw = (await orca.settings.get()) as Record<string, unknown>
+      config = parseConfig(raw || {})
+    } catch {
+      config = { ...DEFAULT_CONFIG }
+    }
+    return config
+  }
+
+  function runScan(force = false): RefreshResult {
+    const now = Date.now()
+    if (!force && scanStats.lastScanAt > 0 && now - scanStats.lastScanAt < MIN_AUTO_RESCAN_MS) {
+      return {
+        filesScanned: 0,
+        filesCached: scanStats.filesCached,
+        totalRecords: records.length,
+        durationMs: 0,
+      }
+    }
+
+    const res = scanner.scan({
+      scanWsl: config.scanWsl,
+      extraLogDirs: config.extraLogDirs,
+      force,
+    })
+
+    records = res.calls.map(priceCall)
+    scanStats = {
+      filesScanned: res.filesScanned,
+      filesCached: res.filesCached,
+      totalRecords: records.length,
+      lastScanAt: Date.now(),
+      scanDurationMs: res.durationMs,
+      agentsFound: res.agentsFound,
+    }
+
+    return {
+      filesScanned: res.filesScanned,
+      filesCached: res.filesCached,
+      totalRecords: records.length,
+      durationMs: res.durationMs,
+    }
+  }
+
+  async function updateStatusBar(notifyPanels = false): Promise<LedgerUpdatedEvent> {
+    const todayLedger = queryLedger(records, { period: 'today', limit: 1 }, scanStats)
+    const t = todayLedger.totals
+    const todayTokens = allTokensOf(t)
+    const event: LedgerUpdatedEvent = {
+      todayCalls: t.calls,
+      todayTokens,
+      todayCost: t.cost,
+      todayErrors: t.errors,
+      updatedAt: Date.now(),
+    }
+
+    const text = statusBarQuotaText(quotaSnapshot.reading, quotaSnapshot.error)
+    const tone = statusBarQuotaTone(quotaSnapshot.reading)
+    const agyLine = summarizeAgyQuota(quotaSnapshot.reading)
+    const todayLine =
+      t.calls > 0
+        ? `Today: ${t.calls} req · ${formatCompactCount(todayTokens)} tok · ${formatStatusCost(t.cost, config)}${t.errors ? ` · ${t.errors} failed` : ''}`
+        : 'Today: 0 req'
+    const rawTooltip = agyLine
+      ? `Antigravity: ${agyLine}\n${todayLine}\nClick to refresh`
+      : quotaSnapshot.error
+        ? `Antigravity quota error: ${quotaSnapshot.error}\n${todayLine}\nClick to retry`
+        : `Antigravity quota loading…\n${todayLine}\nClick to refresh`
+    const tooltip = clampTooltip(rawTooltip)
+
+    const sig = `${text}|${tone}|${t.calls}|${t.errors}|${agyLine}`
+    if (orca.host.has('statusBar.update')) {
+      try {
+        await orca.host.call('statusBar.update', {
+          id: 'today',
+          text,
+          icon: 'gauge',
+          tone,
+          tooltip,
+        })
+      } catch {
+        // Ignore when running outside desktop app
+      }
+    }
+
+    if (notifyPanels && sig !== lastStatusSignature) {
+      orca.panels.post('ledger.updated', event)
+    }
+    lastStatusSignature = sig
+    return event
+  }
+
+  function resetPollTimer(): void {
+    if (pollTimer) {
+      clearInterval(pollTimer)
+      pollTimer = null
+    }
+    if (config.refreshIntervalSec > 0) {
+      const intervalMs = config.refreshIntervalSec * 1000
+      pollTimer = setInterval(() => {
+        try {
+          const res = runScan(false)
+          if (res.filesScanned > 0) {
+            void updateStatusBar(true)
+          }
+          // Refresh Antigravity quota on the same cadence (with 5s jitter tolerance)
+          if (quotaSnapshot.updatedAt === 0 || Date.now() - quotaSnapshot.updatedAt >= Math.max(0, intervalMs - 5000)) {
+            void refreshAgyQuota().catch(() => {})
+          }
+        } catch (err) {
+          orca.log(`background scan error: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }, intervalMs)
+    }
+  }
+
+  // Load config & cached quota quickly; kick off initial disk scan asynchronously so activate() finishes in <50ms
+  await Promise.all([loadConfig(), restoreCachedQuota()])
+
+  // React to Settings changes
+  const settingsSub = orca.settings.onDidChange(async ({ key }) => {
+    const prevWsl = config.scanWsl
+    const prevExtra = config.extraLogDirs
+    await loadConfig()
+    if (key === 'scanWsl' || key === 'extraLogDirs' || prevWsl !== config.scanWsl || prevExtra !== config.extraLogDirs) {
+      scanner.clearCache()
+      runScan(true)
+    }
+    if (key === 'refreshIntervalSec') {
+      resetPollTimer()
+    }
+    const ev = await updateStatusBar(false)
+    orca.panels.post('ledger.updated', toPureJson(ev))
+  })
+
+  // Panel RPC handlers
+  const hQuery = orca.panels.handle('ledger.query', async (input: LedgerQuery): Promise<LedgerResponse> => {
+    if (scanStats.lastScanAt === 0) {
+      runScan(false)
+      void updateStatusBar(false)
+    }
+    return toPureJson(queryLedger(records, input || { period: config.defaultPeriod }, scanStats))
+  })
+
+  const hRefresh = orca.panels.handle('ledger.refresh', async (input): Promise<RefreshResult> => {
+    const force = Boolean(input?.force)
+    if (force) scanner.clearCache()
+    const res = runScan(true)
+    const ev = await updateStatusBar(false)
+    orca.panels.post('ledger.updated', toPureJson(ev))
+    return toPureJson(res)
+  })
+
+  const hExport = orca.panels.handle('ledger.exportCsv', async (input: LedgerQuery): Promise<CsvExportResult> => {
+    if (scanStats.lastScanAt === 0) runScan(false)
+    const matched = filterMatchingRecords(records, input || { period: config.defaultPeriod })
+    // Keep IPC response safely below Orca's 1 MiB payload ceiling
+    let slice = matched
+    let csv = serializeLedgerCsv(slice)
+    if (Buffer.byteLength(csv, 'utf8') > MAX_CSV_BYTES) {
+      const ratio = MAX_CSV_BYTES / Buffer.byteLength(csv, 'utf8')
+      const cap = Math.max(100, Math.floor(slice.length * ratio * 0.92))
+      slice = matched.slice(0, cap)
+      csv = serializeLedgerCsv(slice)
+    }
+    const tag = (input?.period || 'usage').replace(/[^a-zA-Z0-9._-]/g, '_')
+    return toPureJson({
+      filename: `usage-requests-${tag}.csv`,
+      csv,
+      rowCount: slice.length,
+    })
+  })
+
+  const hConfig = orca.panels.handle('config.get', async (): Promise<PluginConfig> => {
+    return toPureJson(await loadConfig())
+  })
+
+  const hQuota = orca.panels.handle('quota.agy.get', async (input): Promise<AgyQuotaSnapshot> => {
+    const wantRefresh = Boolean(input?.refresh)
+    if (wantRefresh || (!quotaSnapshot.reading && !quotaSnapshot.error)) {
+      return refreshAgyQuota()
+    }
+    return toPureJson(quotaSnapshot)
+  })
+
+  const hAcctStatus = orca.panels.handle('accounts.agy.status', async (input): Promise<AgyAccountStatus> => {
+    const st = await getAgyAccountStatus({ probe: Boolean(input?.probe), agyPath: config.agyPath })
+    return toPureJson(enrichAccountStatus(st))
+  })
+
+  const hAcctSave = orca.panels.handle('accounts.agy.save', async (input): Promise<AgySaveProfileResult> => {
+    const res = await saveActiveAgyProfile({ alias: input?.alias, agyPath: config.agyPath })
+    if (res.ok && res.email && quotaSnapshot.reading) {
+      recordAccountQuota(res.email, quotaSnapshot.reading, quotaSnapshot.updatedAt || Date.now())
+    }
+    if (res.status) {
+      res.status = enrichAccountStatus(res.status)
+      orca.panels.post('accounts.updated', toPureJson(res.status))
+    }
+    return toPureJson(res)
+  })
+
+  const hAcctSwitch = orca.panels.handle('accounts.agy.switch', async (input): Promise<AgySwitchResult> => {
+    const email = input?.email || ''
+    const stopProcesses = Boolean(input?.stopProcesses)
+    // Snapshot the outgoing account's current quota before switching away
+    const prevEmail = activeAccountEmail || readTokenIdentityFromLogs(0)?.email || null
+    const prevQuota = quotaSnapshot.reading ? { reading: quotaSnapshot.reading, updatedAt: quotaSnapshot.updatedAt || Date.now() } : null
+    if (prevEmail && prevQuota && prevEmail !== email.trim().toLowerCase()) {
+      recordAccountQuota(prevEmail, prevQuota.reading, prevQuota.updatedAt)
+    }
+
+    const res = await switchAgyAccount({
+      email,
+      stopProcesses,
+      agyPath: config.agyPath,
+    })
+    const quotaBrief = summarizeAgyQuota(res.quota?.reading || null)
+    orca.log(
+      `accounts.agy.switch target=${email} stop=${stopProcesses} ok=${res.ok}${res.needsStopProcesses ? ' needsStop=true' : ''}${quotaBrief ? ` quota=[${quotaBrief}]` : ''} msg=${res.message}`,
+    )
+    if (res.backedUp && prevQuota) {
+      recordAccountQuota(res.backedUp, prevQuota.reading, prevQuota.updatedAt)
+    }
+    if (res.quota) {
+      quotaSnapshot = res.quota
+      if (res.quota.reading) {
+        const landed = res.switchedTo || email.trim().toLowerCase()
+        recordAccountQuota(landed, res.quota.reading, res.quota.updatedAt || Date.now())
+        try {
+          await orca.storage.set(QUOTA_CACHE_KEY, toPureJson(quotaSnapshot) as unknown as Record<string, never>)
+        } catch {
+          // ignore
+        }
+      }
+      orca.panels.post('quota.updated', toPureJson(quotaSnapshot))
+      void updateStatusBar(false)
+    }
+    if (res.status) {
+      res.status = enrichAccountStatus(res.status)
+      orca.panels.post('accounts.updated', toPureJson(res.status))
+    }
+    return toPureJson(res)
+  })
+
+  const hAcctRemove = orca.panels.handle('accounts.agy.remove', async (input): Promise<AgySaveProfileResult> => {
+    const norm = (input?.email || '').trim().toLowerCase()
+    const res = await removeAgyProfile(norm)
+    if (res.ok && norm && accountQuotas[norm]) {
+      delete accountQuotas[norm]
+      void persistAccountQuotas()
+    }
+    if (res.status) {
+      res.status = enrichAccountStatus(res.status)
+      orca.panels.post('accounts.updated', toPureJson(res.status))
+    }
+    return toPureJson(res)
+  })
+
+  const hAcctPrepare = orca.panels.handle('accounts.agy.prepareLogin', async (input): Promise<AgyPrepareLoginResult> => {
+    const prevEmail = activeAccountEmail || readTokenIdentityFromLogs(0)?.email || null
+    if (prevEmail && quotaSnapshot.reading) {
+      recordAccountQuota(prevEmail, quotaSnapshot.reading, quotaSnapshot.updatedAt || Date.now())
+    }
+    const res = await prepareAgyNewLogin({
+      stopProcesses: Boolean(input?.stopProcesses),
+      launchAgy: input?.launchAgy !== false,
+      agyPath: config.agyPath,
+    })
+    if (res.ok) {
+      activeAccountEmail = null
+      quotaSnapshot = { reading: null, updatedAt: Date.now(), error: null }
+      orca.panels.post('quota.updated', toPureJson(quotaSnapshot))
+      void updateStatusBar(false)
+    }
+    if (res.status) {
+      res.status = enrichAccountStatus(res.status)
+      orca.panels.post('accounts.updated', toPureJson(res.status))
+    }
+    return toPureJson(res)
+  })
+
+  // Command palette & StatusBar click command
+  const cmdRefresh = orca.commands.register('usageRequests.refresh', async () => {
+    const res = runScan(true)
+    void refreshAgyQuota().catch(() => {})
+    const ev = await updateStatusBar(false)
+    orca.panels.post('ledger.updated', toPureJson(ev))
+    return `Refreshed ${res.totalRecords} requests (${res.filesScanned} updated files in ${res.durationMs}ms) — Today: ${ev.todayCalls} req, ${formatCompactCount(ev.todayTokens)} tokens, ${formatStatusCost(ev.todayCost, config)}`
+  })
+
+  activeDisposables = [
+    settingsSub,
+    hQuery,
+    hRefresh,
+    hExport,
+    hConfig,
+    hQuota,
+    hAcctStatus,
+    hAcctSave,
+    hAcctSwitch,
+    hAcctRemove,
+    hAcctPrepare,
+    cmdRefresh,
+  ]
+  resetPollTimer()
+
+  // Warm the index right after activation completes; immediately paint cached quota on status bar
+  initTimer = setTimeout(() => {
+    initTimer = null
+    try {
+      runScan(false)
+      void updateStatusBar(true)
+      // If no cached quota yet (or stale past refreshIntervalSec), fetch once in background
+      const stale =
+        !quotaSnapshot.reading ||
+        (config.refreshIntervalSec > 0 && Date.now() - quotaSnapshot.updatedAt >= config.refreshIntervalSec * 1000)
+      if (stale) {
+        void refreshAgyQuota().catch(() => {})
+      }
+      orca.log(`usage-requests initial index ready (${records.length} records in ${scanStats.scanDurationMs}ms)`)
+    } catch (err) {
+      orca.log(`initial scan error: ${err instanceof Error ? err.message : String(err)}`)
+    }
+  }, 50)
+
+  orca.log('usage-requests worker activated')
+}
+
+export async function deactivate(): Promise<void> {
+  if (initTimer) {
+    clearTimeout(initTimer)
+    initTimer = null
+  }
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+  for (const d of activeDisposables) {
+    try {
+      d.dispose()
+    } catch {
+      // ignore
+    }
+  }
+  activeDisposables = []
+}

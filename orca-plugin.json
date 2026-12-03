@@ -1,0 +1,115 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "usage-requests",
+  "name": "Usage Requests",
+  "version": "0.1.0",
+  "description": "Standalone AI agent usage & requests observability sidebar: KPI cards, stacked bar/line trend charts, model & provider breakdowns, speed rankings, responsive request table, detail view, CSV export, and status bar summary.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "main": "src/worker.ts",
+  "pluginApi": 1,
+  "capabilities": [
+    { "kind": "settings:own" },
+    { "kind": "storage:own" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "requests",
+        "title": "Usage Requests",
+        "icon": "activity",
+        "entry": "src/panel.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "usageRequests.refresh",
+        "title": "Usage Requests: Refresh local usage logs"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "today",
+        "text": "Usage ...",
+        "icon": "activity",
+        "tone": "neutral",
+        "tooltip": "Today's AI request usage — click to refresh",
+        "command": "usageRequests.refresh"
+      }
+    ],
+    "settings": [
+      {
+        "key": "defaultPeriod",
+        "title": "Default time period",
+        "description": "Initial period selected when opening the Usage Requests sidebar.",
+        "type": "string",
+        "default": "today",
+        "enum": ["today", "7d", "30d", "all"],
+        "enumLabels": ["Today", "7 days", "30 days", "All"]
+      },
+      {
+        "key": "refreshIntervalSec",
+        "title": "Auto-refresh interval (seconds)",
+        "description": "How often to incrementally rescan local session logs and update the status bar (default 600s = 10 minutes). Set to 0 to disable auto-refresh.",
+        "type": "integer",
+        "default": 600,
+        "minimum": 0,
+        "maximum": 3600
+      },
+      {
+        "key": "currency",
+        "title": "Display currency",
+        "description": "Currency used for estimated costs in the sidebar and status bar.",
+        "type": "string",
+        "default": "USD",
+        "enum": ["USD", "CNY"],
+        "enumLabels": ["USD ($)", "CNY (¥)"]
+      },
+      {
+        "key": "cnyRate",
+        "title": "USD to CNY exchange rate",
+        "description": "Conversion multiplier used when Display currency is CNY.",
+        "type": "number",
+        "default": 7.2,
+        "minimum": 1,
+        "maximum": 20
+      },
+      {
+        "key": "inUncached",
+        "title": "In without cache",
+        "description": "Always show uncached input tokens in the In column even when narrow widths hide the cache columns.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "scanWsl",
+        "title": "Scan WSL distributions (Windows)",
+        "description": "Also scan local agent session logs inside installed WSL distributions on Windows.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "extraLogDirs",
+        "title": "Additional log directories",
+        "description": "Optional extra directories to scan (one per line, format: agent=path, e.g. claude=/custom/path).",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "claude=C:\\custom\\.claude\\projects"
+      },
+      {
+        "key": "agyPath",
+        "title": "Antigravity CLI (agy) path",
+        "description": "Executable name or path used to query Antigravity quota via `agy -p /usage --output-format json`.",
+        "type": "string",
+        "default": "agy",
+        "placeholder": "agy"
+      }
+    ]
+  }
+}

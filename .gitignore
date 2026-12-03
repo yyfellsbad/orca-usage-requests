@@ -1,0 +1,6 @@
+.orca/
+node_modules/
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db
