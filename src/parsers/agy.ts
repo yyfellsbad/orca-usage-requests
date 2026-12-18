@@ -168,13 +168,137 @@ function loadNodeSqlite() {
   return cachedSqliteMod
 }
 
+const AGY_AUTH_EMAIL_RE = /applyAuthResult:\s+email=([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/g
+const AGY_LOG_FILENAME_TS_RE = /(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})/
+
+export interface AgyAuthEvent {
+  ts: number
+  email: string
+}
+
+function parseLogFilenameTs(name: string): number {
+  const m = AGY_LOG_FILENAME_TS_RE.exec(name)
+  if (!m) return 0
+  const [, y, mo, d, h, mi, s] = m
+  const ms = new Date(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s)).getTime()
+  return Number.isFinite(ms) ? ms : 0
+}
+
+function extractLastEmailFromLogFile(fullPath: string, size: number): string | null {
+  try {
+    const fd = fs.openSync(fullPath, 'r')
+    try {
+      // Auth result is typically near the start of each CLI/ACP log, and may re-appear near the tail after refresh
+      const headLen = Math.min(size, 16 * 1024)
+      const headBuf = Buffer.alloc(headLen)
+      fs.readSync(fd, headBuf, 0, headLen, 0)
+      let found: string | null = null
+      AGY_AUTH_EMAIL_RE.lastIndex = 0
+      let m: RegExpExecArray | null
+      const headText = headBuf.toString('utf8')
+      while ((m = AGY_AUTH_EMAIL_RE.exec(headText)) !== null) {
+        found = m[1].trim().toLowerCase()
+      }
+      if (size > headLen) {
+        const tailLen = Math.min(size - headLen, 64 * 1024)
+        const tailBuf = Buffer.alloc(tailLen)
+        fs.readSync(fd, tailBuf, 0, tailLen, size - tailLen)
+        AGY_AUTH_EMAIL_RE.lastIndex = 0
+        const tailText = tailBuf.toString('utf8')
+        while ((m = AGY_AUTH_EMAIL_RE.exec(tailText)) !== null) {
+          found = m[1].trim().toLowerCase()
+        }
+      }
+      return found
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Builds a chronological auth-identity timeline from `<rootDir>/log/*.log`.
+ */
+export function readAgyRootAuthTimeline(rootDir: string): AgyAuthEvent[] {
+  const logDir = path.join(rootDir, 'log')
+  const events: AgyAuthEvent[] = []
+  try {
+    if (!fs.existsSync(logDir)) return events
+    for (const d of fs.readdirSync(logDir, { withFileTypes: true })) {
+      if (!d.isFile() || !d.name.endsWith('.log')) continue
+      const full = path.join(logDir, d.name)
+      try {
+        const st = fs.statSync(full)
+        if (st.size === 0) continue
+        const email = extractLastEmailFromLogFile(full, st.size)
+        if (!email) continue
+        const ts = parseLogFilenameTs(d.name) || Math.round(st.mtimeMs)
+        events.push({ ts, email })
+      } catch {
+        // Skip unreadable log
+      }
+    }
+  } catch {
+    // Ignore missing log dir
+  }
+  events.sort((a, b) => a.ts - b.ts)
+  return events
+}
+
+/**
+ * Resolves which Antigravity account email owns a call at `callTs` given its root's auth timeline.
+ * Single-account roots (such as Orca isolated `agy-sessions/<hash>`) match unambiguously in O(1);
+ * multi-account roots binary-search the nearest preceding auth event.
+ */
+export function resolveAgyAccountAt(timeline: readonly AgyAuthEvent[], callTs: number): string | undefined {
+  if (!timeline.length) return undefined
+  const firstEmail = timeline[0].email
+  let single = true
+  for (let i = 1; i < timeline.length; i++) {
+    if (timeline[i].email !== firstEmail) {
+      single = false
+      break
+    }
+  }
+  if (single) return firstEmail
+
+  // Binary search for latest auth event at or shortly after callTs (+2m clock/start slack)
+  const target = callTs + 120_000
+  let lo = 0
+  let hi = timeline.length - 1
+  let best = -1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (timeline[mid].ts <= target) {
+      best = mid
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  if (best >= 0) return timeline[best].email
+  // Slightly before the earliest retained log in this root (within 24h)
+  if (timeline[0].ts - callTs <= 86_400_000) return timeline[0].email
+  return undefined
+}
+
+export function agyRootDirFromTranscript(transcriptPath: string): string {
+  // <root>/brain/<convId>/.system_generated/logs/transcript*.jsonl -> <root>
+  const logsDir = path.dirname(transcriptPath)
+  const sysGenDir = path.dirname(logsDir)
+  const convDir = path.dirname(sysGenDir)
+  const brainDir = path.dirname(convDir)
+  return path.dirname(brainDir)
+}
+
 export function agyConversationDbPath(transcriptPath: string): string {
   // <root>/brain/<convId>/.system_generated/logs/transcript*.jsonl -> <root>/conversations/<convId>.db
   const logsDir = path.dirname(transcriptPath)
   const sysGenDir = path.dirname(logsDir)
   const convDir = path.dirname(sysGenDir)
-  const brainDir = path.dirname(convDir)
-  const rootDir = path.dirname(brainDir)
+  const rootDir = agyRootDirFromTranscript(transcriptPath)
   return path.join(rootDir, 'conversations', `${path.basename(convDir)}.db`)
 }
 
@@ -248,6 +372,7 @@ export function parseAgyJsonl(
   content: string,
   filePath: string,
   stepMeta?: Map<number, AgyStepMeta>,
+  authTimeline?: readonly AgyAuthEvent[],
 ): ParsedCall[] {
   const calls: ParsedCall[] = []
   const logsDir = path.dirname(filePath)
@@ -291,6 +416,7 @@ export function parseAgyJsonl(
     const ms = safeNum(obj.duration_ms) || safeNum(meta?.ms)
     const ttft = safeNum(obj.ttft_ms) || safeNum(meta?.ttftMs)
     const prov = normalizeProvider(model.startsWith('gemini') ? 'google' : undefined)
+    const account = authTimeline?.length ? resolveAgyAccountAt(authTimeline, ts) : undefined
 
     calls.push({
       id: `agy:${convId}:step:${stepIdx}`,
@@ -300,6 +426,7 @@ export function parseAgyJsonl(
       agentName: agentDisplayName('agy'),
       provider: prov.id,
       providerName: prov.name,
+      account,
       req: model,
       model,
       served: model,
@@ -322,12 +449,13 @@ export function parseAgyJsonl(
   return calls
 }
 
-export function readAgyFile(filePath: string): ParsedCall[] {
+export function readAgyFile(filePath: string, authTimeline?: readonly AgyAuthEvent[]): ParsedCall[] {
   try {
     const content = fs.readFileSync(filePath, 'utf8')
     const dbPath = agyConversationDbPath(filePath)
     const meta = readAgyDbSteps(dbPath)
-    return parseAgyJsonl(content, filePath, meta)
+    const timeline = authTimeline ?? readAgyRootAuthTimeline(agyRootDirFromTranscript(filePath))
+    return parseAgyJsonl(content, filePath, meta, timeline)
   } catch {
     return []
   }

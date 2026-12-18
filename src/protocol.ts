@@ -1,7 +1,8 @@
 export type PeriodPreset = 'today' | '7d' | '30d' | 'all'
 export type Currency = 'USD' | 'CNY'
+export type ThemeAccent = 'default' | 'sakura' | 'ocean' | 'violet' | 'amber' | 'matcha'
 export type StatusFilter = '' | 'failed' | 'retried'
-export type SplitDimension = 'model' | 'agent' | 'provider' | 'modelAt'
+export type SplitDimension = 'model' | 'agent' | 'provider' | 'account' | 'modelAt'
 export type ChartMetric = 'tokens' | 'cost' | 'calls' | 'speed' | 'ttft'
 
 export interface PluginConfig {
@@ -13,6 +14,8 @@ export interface PluginConfig {
   scanWsl: boolean
   extraLogDirs: string
   agyPath: string
+  autoWakeupModel: string
+  themeAccent: ThemeAccent
 }
 
 export interface AgyQuotaBucket {
@@ -68,13 +71,33 @@ export interface AgyProfileQuotaCache {
   updatedAt: number
 }
 
+export interface AgyProfileWeeklyUsage {
+  /** Rolling 7-day totals (last 7 * 24h) */
+  tokens7d: number
+  input7d: number
+  output7d: number
+  cache7d: number
+  calls7d: number
+  cost7d: number
+  /** Current 7-day quota cycle totals (from resetsAt - 7d .. now), when resetsAt is known & in the future */
+  cycleTokens?: number
+  cycleInput?: number
+  cycleOutput?: number
+  cycleCache?: number
+  cycleCalls?: number
+  cycleCost?: number
+  cycleStartAt?: number
+}
+
 export interface AgySavedProfile {
   email: string
   alias?: string
   scopeHash?: string
   savedAt?: string
   hasVaultCred: boolean
+  orcaManaged?: boolean
   lastQuota?: AgyProfileQuotaCache
+  weeklyUsage?: AgyProfileWeeklyUsage
 }
 
 export interface AgyAccountStatus {
@@ -84,6 +107,8 @@ export interface AgyAccountStatus {
   uiLabelEmail: string | null
   mismatch: boolean
   scopeHash: string | null
+  orcaManaged?: boolean
+  orcaSelectedEmail?: string | null
   profiles: AgySavedProfile[]
   runningProcesses: AgyProcessInfo[]
   activeTurnWarning: boolean
@@ -117,6 +142,31 @@ export interface AgyPrepareLoginResult {
   message: string
 }
 
+export interface AgyWakeupState {
+  enabled: boolean
+  model: string
+  inProgress: boolean
+  nextScheduledAt: number | null
+  lastAt: number | null
+  lastEmail: string | null
+  lastOk: boolean | null
+  lastTrigger: 'auto' | 'manual' | null
+  lastMessage: string | null
+}
+
+export interface AgyWakeupResult {
+  ok: boolean
+  woke?: boolean
+  skipped?: boolean
+  email?: string
+  needsStopProcesses?: boolean
+  runningProcesses?: AgyProcessInfo[]
+  quota?: AgyQuotaSnapshot
+  status?: AgyAccountStatus
+  wakeup?: AgyWakeupState
+  message: string
+}
+
 export interface UsageRecord {
   /** Stable unique ID for deduplication and React/DOM keying. */
   id: string
@@ -130,6 +180,8 @@ export interface UsageRecord {
   /** Logical provider/source recorded by the session file, or "local". */
   provider: string
   providerName: string
+  /** Optional authenticated account email (e.g. Antigravity Google email). */
+  account?: string
   /** Requested model (if distinct from served). */
   req: string
   /** Sent/recorded model ID. */
@@ -297,6 +349,7 @@ export interface LedgerQuery {
   day?: string
   agent?: string
   provider?: string
+  account?: string
   model?: string
   status?: StatusFilter
   q?: string
@@ -327,6 +380,7 @@ export interface LedgerResponse {
   chartBy: Record<SplitDimension, ShareItem[]>
   agents: NamedOption[]
   providers: NamedOption[]
+  accounts: NamedOption[]
   models: NamedOption[]
   speeds: ModelSpeedItem[]
   providerSpeeds: ProviderSpeedItem[]
@@ -347,6 +401,33 @@ export interface CsvExportResult {
   rowCount: number
 }
 
+export type HeatmapMetric = 'tokens' | 'calls' | 'cost'
+export type HeatmapRange = '3m' | '6m' | '1y'
+
+export interface HeatmapQuery {
+  tz?: string
+  agent?: string
+  provider?: string
+  account?: string
+  model?: string
+  status?: StatusFilter
+  q?: string
+}
+
+export interface HeatmapDay {
+  date: string
+  calls: number
+  tokens: number
+  cost: number
+  unpriced?: number
+}
+
+export interface HeatmapResponse {
+  from: string
+  to: string
+  days: HeatmapDay[]
+}
+
 export interface LedgerUpdatedEvent {
   todayCalls: number
   todayTokens: number
@@ -358,9 +439,11 @@ export interface LedgerUpdatedEvent {
 declare module 'orca' {
   interface PluginRequests {
     'ledger.query': { input: LedgerQuery; output: LedgerResponse }
+    'ledger.heatmap': { input: HeatmapQuery; output: HeatmapResponse }
     'ledger.refresh': { input: { force?: boolean } | undefined; output: RefreshResult }
     'ledger.exportCsv': { input: LedgerQuery; output: CsvExportResult }
     'config.get': { input: undefined; output: PluginConfig }
+    'config.setTheme': { input: { themeAccent: ThemeAccent }; output: PluginConfig }
     'quota.agy.get': { input: { refresh?: boolean } | undefined; output: AgyQuotaSnapshot }
     'accounts.agy.status': { input: { probe?: boolean } | undefined; output: AgyAccountStatus }
     'accounts.agy.save': { input: { alias?: string } | undefined; output: AgySaveProfileResult }
@@ -373,10 +456,18 @@ declare module 'orca' {
       input: { stopProcesses?: boolean; launchAgy?: boolean } | undefined
       output: AgyPrepareLoginResult
     }
+    'quota.agy.wakeupStatus': { input: undefined; output: AgyWakeupState }
+    'quota.agy.wakeupConfig': { input: { enabled: boolean }; output: AgyWakeupState }
+    'quota.agy.wakeup': {
+      input: { email?: string; stopProcesses?: boolean; force?: boolean } | undefined
+      output: AgyWakeupResult
+    }
   }
   interface PluginPanelEvents {
     'ledger.updated': LedgerUpdatedEvent
     'quota.updated': AgyQuotaSnapshot
     'accounts.updated': AgyAccountStatus
+    'wakeup.updated': AgyWakeupState
+    'config.updated': PluginConfig
   }
 }

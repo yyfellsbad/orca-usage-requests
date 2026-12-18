@@ -73,6 +73,7 @@ export function renderRequestDetail(
 
   add('时间', fmtTimeFull(r.t), 'num')
   add('Agent', `${r.agentName}${r.subagent ? ' · Subagent' : ''}`)
+  add('账号', r.account, 'mono', r.account)
   add('来源 / 供应商', r.providerName)
   add('请求模型', r.req, 'mono', r.req)
   if (r.served && r.served !== r.req) {

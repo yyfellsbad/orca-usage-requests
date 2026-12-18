@@ -3,13 +3,17 @@ import type {
   AgyProcessInfo,
   AgyProfileQuotaBucket,
   AgyProfileQuotaCache,
+  AgyProfileWeeklyUsage,
   AgyQuotaBucket,
   AgyQuotaSnapshot,
+  AgyWakeupState,
+  PluginConfig,
 } from '../protocol.ts'
+import { fmtCompact, fmtCost, fmtExact } from './format.ts'
 import { ICONS, svgIcon } from './icons.ts'
 
 export interface PendingProcessGuard {
-  kind: 'switch' | 'prepareLogin'
+  kind: 'switch' | 'prepareLogin' | 'switchAndWake'
   targetEmail?: string
   processes: AgyProcessInfo[]
   message: string
@@ -23,6 +27,8 @@ export interface AccountNotice {
 export interface QuotaCardOptions {
   snapshot: AgyQuotaSnapshot | null
   accountStatus: AgyAccountStatus | null
+  wakeupState: AgyWakeupState | null
+  config: PluginConfig
   loading: boolean
   accountBusy: string
   accountNotice: AccountNotice | null
@@ -34,6 +40,8 @@ export interface QuotaCardOptions {
   onToggleOpen: () => void
   onToggleMode: () => void
   onToggle3p: () => void
+  onToggleWakeup: () => void
+  onTriggerWakeup: (email?: string, stopProcesses?: boolean) => void
   onRefresh: () => void
   onSaveCurrent: () => void
   onSwitchAccount: (email: string, stopProcesses?: boolean) => void
@@ -133,6 +141,31 @@ function formatProfileQuotaTooltip(cache: AgyProfileQuotaCache, showUsed: boolea
   return lines.join('\n')
 }
 
+function formatWeeklyUsageTooltip(u: AgyProfileWeeklyUsage, config: PluginConfig): string {
+  const lines: string[] = []
+  if (u.cycleStartAt !== undefined && u.cycleTokens !== undefined) {
+    const startLabel = new Date(u.cycleStartAt).toLocaleString(undefined, {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+    lines.push(`本 7d 周期总 Tokens（${startLabel} 起）：${fmtCompact(u.cycleTokens)}（${fmtExact(u.cycleTokens)}）`)
+    lines.push(
+      `• 输入 ${fmtCompact(u.cycleInput || 0)} · 输出 ${fmtCompact(u.cycleOutput || 0)} · 缓存 ${fmtCompact(u.cycleCache || 0)}`,
+    )
+    lines.push(
+      `• ${fmtExact(u.cycleCalls || 0)} 次请求${u.cycleCost && u.cycleCost > 0 ? ` · 估算 ${fmtCost(u.cycleCost, config, true)}` : ''}`,
+    )
+    lines.push(`滚动近 7 天：${fmtCompact(u.tokens7d)}（${fmtExact(u.calls7d)} 次）`)
+  } else {
+    lines.push(`本 7d 周期：未开始计时`)
+    lines.push(`滚动近 7 天：${fmtCompact(u.tokens7d)}（${fmtExact(u.calls7d)} 次）`)
+  }
+  return lines.join('\n')
+}
+
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
 function svgEl<K extends keyof SVGElementTagNameMap>(
@@ -151,11 +184,42 @@ function isThirdPartyGroup(g: { name: string; buckets: { id: string }[] }): bool
   return g.buckets.length > 0 && g.buckets.every((b) => b.id.startsWith('3p-'))
 }
 
+function profileNeedsWeeklyWakeup(cache: AgyProfileQuotaCache | undefined, now = Date.now()): boolean {
+  if (!cache || !cache.buckets.length) return false
+  const weekly = cache.buckets.find(
+    (b) => !/claude|gpt|3p/i.test(b.group) && !b.id.startsWith('3p-') && (b.window === 'weekly' || b.id === 'gemini-weekly'),
+  )
+  if (!weekly) return false
+  if (weekly.resetsAt === null && weekly.remainingPercent >= 100) return true
+  return weekly.resetsAt !== null && weekly.resetsAt <= now
+}
+
+function readingNeedsWeeklyWakeup(snapshot: AgyQuotaSnapshot | null, now = Date.now()): boolean {
+  const reading = snapshot?.reading
+  if (!reading || !reading.groups.length) return false
+  const gem = reading.groups.find((g) => !isThirdPartyGroup(g))
+  if (!gem) return false
+  const weekly = gem.buckets.find((b) => b.window === 'weekly' || b.id === 'gemini-weekly')
+  if (!weekly) return false
+  if (weekly.resetsAt === null && weekly.remainingPercent >= 100) return true
+  return weekly.resetsAt !== null && weekly.resetsAt <= now
+}
+
 function ringColors(role: 'outer' | 'inner', tone: 'ok' | 'warn' | 'bad'): { from: string; to: string; solid: string } {
   if (tone === 'bad') return { from: '#fb7185', to: '#ef4444', solid: '#f87171' }
   if (tone === 'warn') return { from: '#fcd34d', to: '#f59e0b', solid: '#fbbf24' }
-  if (role === 'inner') return { from: '#60a5fa', to: '#38bdf8', solid: '#38bdf8' }
-  return { from: '#34d399', to: '#10b981', solid: '#34d399' }
+  if (role === 'inner') {
+    return {
+      from: 'var(--ring-inner-from, #60a5fa)',
+      to: 'var(--ring-inner-to, #38bdf8)',
+      solid: 'var(--ring-inner-solid, #38bdf8)',
+    }
+  }
+  return {
+    from: 'var(--ring-outer-from, #34d399)',
+    to: 'var(--ring-outer-to, #10b981)',
+    solid: 'var(--ring-outer-solid, #34d399)',
+  }
 }
 
 let ringGradSeq = 0
@@ -259,24 +323,33 @@ function buildAccountSection(opts: QuotaCardOptions): HTMLElement | null {
     : '当前 Windows 凭据槽为空 (gemini:antigravity)'
   left.append(emailSpan)
 
+  if (st.orcaManaged) {
+    const syncPill = el('span', 'acct-badge ok', 'Orca 联动')
+    syncPill.title =
+      '已对接 Orca 官方账号管理（orca account select）：在此点击切换会同时切换 Orca Settings → Accounts、后续新开会话及底层凭据，不会再被 Orca 覆盖回旧号。'
+    left.append(syncPill)
+  }
+
   if (st.mismatch) {
     const mis = el('span', 'acct-badge bad', '标签不一致')
-    mis.title = `当前真实 Token 为 ${st.tokenEmail}，但 Antigravity IDE 标签为 ${st.uiLabelEmail}`
+    mis.title = `当前真实 Token 为 ${st.tokenEmail}，但 Antigravity 桌面端标签为 ${st.uiLabelEmail}（再次点击切换或重启桌面端即可同步）`
     left.append(mis)
   }
 
-  // Running processes status pill
+  // Running processes status pill (only highlight as warning when not Orca-managed)
   const procCount = st.runningProcesses.length
-  const procPill = el(
-    'span',
-    `acct-badge ${procCount > 0 ? 'warn' : 'ok'}`,
-    procCount > 0 ? `${procCount} 进程` : '进程已清空',
-  )
-  procPill.title =
-    procCount > 0
-      ? `正在运行的相关进程（切换前需关闭）：\n${st.runningProcesses.map((p) => `• ${p.role} (pid ${p.pid})`).join('\n')}`
-      : '未检测到 Antigravity IDE / language_server / agy 进程，可直接一键切换'
-  left.append(procPill)
+  if (procCount > 0 || !st.orcaManaged) {
+    const procPill = el(
+      'span',
+      `acct-badge ${procCount > 0 ? (st.orcaManaged ? '' : 'warn') : 'ok'}`,
+      procCount > 0 ? `${procCount} 进程` : '进程已清空',
+    )
+    procPill.title =
+      procCount > 0
+        ? `${st.orcaManaged ? '后台运行中的相关进程（Orca 联动账号可直接一键切换，桌面端重启后生效）：' : '正在运行的相关进程（切换前需关闭）：'}\n${st.runningProcesses.map((p) => `• ${p.role} (pid ${p.pid})`).join('\n')}`
+        : '未检测到 Antigravity IDE / language_server / agy 进程，可直接一键切换'
+    left.append(procPill)
+  }
 
   const actions = el('div', 'acct-actions')
   const busy = Boolean(opts.accountBusy)
@@ -310,20 +383,24 @@ function buildAccountSection(opts: QuotaCardOptions): HTMLElement | null {
       const isConfirmDel = opts.confirmRemoveEmail === p.email
 
       const now = Date.now()
-      const wrap = el('div', `acct-chip${isCurrent ? ' current' : ''}`)
+      const needsWake = !isCurrent && profileNeedsWeeklyWakeup(p.lastQuota, now)
+      const wrap = el('div', `acct-chip${isCurrent ? ' current' : ''}${needsWake ? ' wake-due' : ''}`)
       const btn = el('button', 'acct-chip-main')
       btn.type = 'button'
       btn.disabled = busy
 
       const tipLines = [
         isCurrent
-          ? `当前活跃账号：${p.email}${p.savedAt ? ` · 备份于 ${p.savedAt}` : ''}（点击刷新额度）`
-          : `一键切换至 ${p.email}${p.savedAt ? ` · 备份于 ${p.savedAt}` : ''}`,
+          ? `当前活跃账号：${p.email}${p.orcaManaged ? ' · Orca 已同步' : ''}${p.savedAt ? ` · 更新于 ${p.savedAt}` : ''}（点击刷新额度）`
+          : `一键${p.orcaManaged ? '统一切换（同步 Orca）' : '切换'}至 ${p.email}${p.savedAt ? ` · 备份于 ${p.savedAt}` : ''}`,
       ]
       if (p.lastQuota && p.lastQuota.buckets.length > 0) {
         tipLines.push(formatProfileQuotaTooltip(p.lastQuota, opts.showUsed, now))
       } else {
         tipLines.push('暂无该账号的额度快照，切换或刷新后自动记录')
+      }
+      if (p.weeklyUsage) {
+        tipLines.push(formatWeeklyUsageTooltip(p.weeklyUsage, opts.config))
       }
       btn.title = tipLines.join('\n')
 
@@ -359,6 +436,28 @@ function buildAccountSection(opts: QuotaCardOptions): HTMLElement | null {
       }
       btn.append(metaRow)
 
+      if (p.weeklyUsage) {
+        const u = p.weeklyUsage
+        const hasCycle = u.cycleStartAt !== undefined && u.cycleTokens !== undefined
+        const usageRow = el('div', 'acct-chip-usage num')
+        const uLeft = el('span', 'acct-u-main')
+        const tokVal = hasCycle ? u.cycleTokens! : 0
+        uLeft.append(
+          el('span', 'acct-u-lbl', '本周期'),
+          el('span', 'acct-u-val', tokVal > 0 ? `${fmtCompact(tokVal)} tok` : '0 tok'),
+        )
+        const uRight = el('span', 'acct-u-sub')
+        if (hasCycle) {
+          const calls = u.cycleCalls || 0
+          const costPart = u.cycleCost && u.cycleCost > 0 ? ` · ${fmtCost(u.cycleCost, opts.config, true)}` : ''
+          uRight.textContent = calls > 0 ? `${fmtCompact(calls)} 次${costPart}` : '本周期无记录'
+        } else {
+          uRight.textContent = u.tokens7d > 0 ? `近7天 ${fmtCompact(u.tokens7d)}` : '未开启周期'
+        }
+        usageRow.append(uLeft, uRight)
+        btn.append(usageRow)
+      }
+
       btn.onclick = () => {
         if (isCurrent) {
           opts.onRefresh()
@@ -369,23 +468,33 @@ function buildAccountSection(opts: QuotaCardOptions): HTMLElement | null {
       wrap.append(btn)
 
       if (!isCurrent) {
-        if (isConfirmDel) {
-          const okDel = el('button', 'acct-chip-del confirm', '确认删')
-          okDel.type = 'button'
-          okDel.disabled = busy
-          okDel.onclick = () => opts.onRemoveProfile(p.email)
-          const noDel = el('button', 'acct-chip-del', '×')
-          noDel.type = 'button'
-          noDel.title = '取消'
-          noDel.onclick = () => opts.onSetConfirmRemove('')
-          wrap.append(okDel, noDel)
-        } else {
-          const del = el('button', 'acct-chip-del', '×')
-          del.type = 'button'
-          del.disabled = busy
-          del.title = `从保险库移除 ${p.email}`
-          del.onclick = () => opts.onSetConfirmRemove(p.email)
-          wrap.append(del)
+        if (needsWake && !isConfirmDel) {
+          const wakeBtn = el('button', 'acct-chip-wake', '切号唤醒')
+          wakeBtn.type = 'button'
+          wakeBtn.disabled = busy || Boolean(opts.wakeupState?.inProgress)
+          wakeBtn.title = `${p.email} 的 7d 周期已重置/未计时，点击一键切换并发送极简请求开启下一周期`
+          wakeBtn.onclick = () => opts.onTriggerWakeup(p.email, false)
+          wrap.append(wakeBtn)
+        }
+        if (!p.orcaManaged) {
+          if (isConfirmDel) {
+            const okDel = el('button', 'acct-chip-del confirm', '确认删')
+            okDel.type = 'button'
+            okDel.disabled = busy
+            okDel.onclick = () => opts.onRemoveProfile(p.email)
+            const noDel = el('button', 'acct-chip-del', '×')
+            noDel.type = 'button'
+            noDel.title = '取消'
+            noDel.onclick = () => opts.onSetConfirmRemove('')
+            wrap.append(okDel, noDel)
+          } else {
+            const del = el('button', 'acct-chip-del', '×')
+            del.type = 'button'
+            del.disabled = busy
+            del.title = `从保险库移除 ${p.email}`
+            del.onclick = () => opts.onSetConfirmRemove(p.email)
+            wrap.append(del)
+          }
         }
       }
 
@@ -439,13 +548,19 @@ function buildAccountSection(opts: QuotaCardOptions): HTMLElement | null {
     const stopAndGo = el(
       'button',
       'btn-warn',
-      g.kind === 'switch' ? '关闭相关进程并切换' : '关闭相关进程并登新号',
+      g.kind === 'switch'
+        ? '关闭相关进程并切换'
+        : g.kind === 'switchAndWake'
+          ? '关闭相关进程并切号唤醒'
+          : '关闭相关进程并登新号',
     )
     stopAndGo.type = 'button'
     stopAndGo.disabled = busy
     stopAndGo.onclick = () => {
       if (g.kind === 'switch' && g.targetEmail) {
         opts.onSwitchAccount(g.targetEmail, true)
+      } else if (g.kind === 'switchAndWake' && g.targetEmail) {
+        opts.onTriggerWakeup(g.targetEmail, true)
       } else {
         opts.onPrepareLogin(true)
       }
@@ -470,10 +585,27 @@ function buildAccountSection(opts: QuotaCardOptions): HTMLElement | null {
 }
 
 export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
-  const { snapshot, accountStatus, loading, isOpen, showUsed, show3p, onToggleOpen, onToggleMode, onToggle3p, onRefresh } = opts
+  const {
+    snapshot,
+    accountStatus,
+    wakeupState,
+    loading,
+    isOpen,
+    showUsed,
+    show3p,
+    onToggleOpen,
+    onToggleMode,
+    onToggle3p,
+    onToggleWakeup,
+    onTriggerWakeup,
+    onRefresh,
+  } = opts
   const card = el('div', 'section-card quota-card')
   const reading = snapshot?.reading || null
   const has3pGroup = Boolean(reading && reading.groups.some((g) => isThirdPartyGroup(g)))
+  const wakeEnabled = Boolean(wakeupState?.enabled)
+  const wakeBusy = Boolean(wakeupState?.inProgress)
+  const activeWakeDue = readingNeedsWeeklyWakeup(snapshot)
 
   const head = el('div', `section-head${isOpen ? '' : ' collapsed'}`)
   const toggle = el('button', 'collapse-btn')
@@ -499,6 +631,25 @@ export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
   }
 
   if (isOpen) {
+    const wakeToggle = el('button', `quota-mode-btn wake-toggle${wakeEnabled ? ' on' : ''}`)
+    wakeToggle.type = 'button'
+    wakeToggle.setAttribute('aria-pressed', String(wakeEnabled))
+    const wakeDot = el('i', 'wake-dot')
+    wakeToggle.append(wakeDot, el('span', '', '自动叫醒'))
+    const wakeTip: string[] = [
+      wakeEnabled
+        ? '7d 自动叫醒已开启：当前账号 Gemini 7d 重置后将自动发 1 条极简指令开启下一周期'
+        : '点击开启 7d 自动叫醒：当前账号 Gemini 7d 重置后自动发 1 条极简指令开启下一周期',
+    ]
+    if (wakeupState?.model) wakeTip.push(`唤醒模型：${wakeupState.model}（effort: none）`)
+    if (wakeEnabled && wakeupState?.nextScheduledAt) {
+      wakeTip.push(`下次计划检测：${new Date(wakeupState.nextScheduledAt).toLocaleString()}`)
+    }
+    if (wakeupState?.lastMessage) wakeTip.push(`上次记录：${wakeupState.lastMessage}`)
+    wakeToggle.title = wakeTip.join('\n')
+    wakeToggle.onclick = onToggleWakeup
+    right.append(wakeToggle)
+
     if (has3pGroup) {
       const btn3p = el('button', `quota-mode-btn${show3p ? ' on' : ''}`, 'Claude/GPT')
       btn3p.type = 'button'
@@ -625,7 +776,7 @@ export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
 
       const dot = el('span', 'qring-dot')
       dot.style.background = colors.solid
-      dot.style.boxShadow = `0 0 6px ${colors.solid}66`
+      dot.style.boxShadow = `0 0 6px color-mix(in srgb, ${colors.solid} 48%, transparent)`
 
       const textCol = el('div', 'qring-leg-text')
       const topLine = el('div', 'qring-leg-top')
@@ -650,6 +801,44 @@ export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
   }
 
   body.append(grid)
+
+  // Compact 7d Auto Wake-up status bar (shown when enabled, due, in progress, or last run failed)
+  if (wakeEnabled || activeWakeDue || wakeBusy || wakeupState?.lastOk === false) {
+    const bar = el(
+      'div',
+      `wakeup-bar${activeWakeDue ? ' due' : wakeupState?.lastOk === false ? ' err' : wakeEnabled ? ' active' : ''}`,
+    )
+    const left = el('div', 'wakeup-left')
+    left.append(el('i', `wakeup-ind${wakeBusy ? ' spin-dot' : ''}`))
+    let label = ''
+    if (wakeBusy) {
+      label = `正在发送 7d 极简唤醒请求（${wakeupState?.model || 'gemini-4-hydrogen-low'}）…`
+    } else if (activeWakeDue) {
+      label = wakeEnabled
+        ? '当前账号 7d 已重置 / 未计时 · 将自动唤醒开启下周期'
+        : '当前账号 7d 已重置 / 未计时 · 点击立即唤醒开启下周期'
+    } else if (wakeupState?.lastOk === false && wakeupState.lastMessage) {
+      label = wakeupState.lastMessage
+    } else if (wakeEnabled && wakeupState?.nextScheduledAt) {
+      label = `7d 自动叫醒已开启 · 将于 ${formatShortTime(wakeupState.nextScheduledAt)} 自动开启下周期`
+    } else {
+      label = '7d 自动叫醒已开启 · 监测当前账号重置时间'
+    }
+    const textSpan = el('span', 'wakeup-text num', label)
+    if (wakeupState?.lastMessage) {
+      textSpan.title = `${wakeupState.lastMessage}${wakeupState.lastAt ? `（${new Date(wakeupState.lastAt).toLocaleString()}）` : ''}`
+    }
+    left.append(textSpan)
+
+    const act = el('button', `quota-mode-btn${activeWakeDue ? ' highlight' : ''}`, wakeBusy ? '唤醒中…' : '立即唤醒')
+    act.type = 'button'
+    act.disabled = wakeBusy || Boolean(opts.accountBusy)
+    act.title = `向当前活跃账号发送一条极简指令（${wakeupState?.model || 'gemini-4-hydrogen-low'}，effort: none）以开启新的 7d 计时周期`
+    act.onclick = () => onTriggerWakeup(undefined, false)
+
+    bar.append(left, act)
+    body.append(bar)
+  }
 
   if (snapshot?.error) {
     const warn = el('div', 'quota-stale-err', `上次刷新失败（显示缓存）：${snapshot.error}`)

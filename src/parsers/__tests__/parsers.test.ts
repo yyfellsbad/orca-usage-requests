@@ -1,9 +1,13 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import zlib from 'node:zlib'
 import { assert, describe, test } from 'orca/testing'
-import { parseAgyJsonl } from '../agy.ts'
+import { parseAgyJsonl, resolveAgyAccountAt } from '../agy.ts'
 import { parseClaudeJsonl } from '../claude.ts'
 import { parseCodexJsonl } from '../codex.ts'
 import { decompressZstdFrames, parseDshJsonl } from '../dsh.ts'
+import { LocalLogScanner } from '../index.ts'
 import { parseOpenCodeJson } from '../opencode.ts'
 import { parsePiJsonl } from '../pi.ts'
 
@@ -249,5 +253,68 @@ describe('Local agent session parsers', () => {
     assert.equal(calls[0].reportedCost, 0.042)
     assert.equal(calls[0].ms, 4500)
     assert.equal(calls[0].cache_read, 5000)
+  })
+
+  test('LocalLogScanner discovers Orca isolated agy-sessions transcripts alongside legacy CLI root', () => {
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-req-orca-agy-'))
+    try {
+      const logsDir = path.join(
+        tmpHome,
+        'AppData',
+        'Roaming',
+        'orca',
+        'agy-sessions',
+        'a1b2c3d4e5f60718',
+        'brain',
+        'conv-orca-1',
+        '.system_generated',
+        'logs',
+      )
+      fs.mkdirSync(logsDir, { recursive: true })
+      fs.writeFileSync(
+        path.join(logsDir, 'transcript_full.jsonl'),
+        JSON.stringify({
+          step_index: 3,
+          source: 'MODEL',
+          status: 'DONE',
+          created_at: '2026-12-10T06:40:00Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 5500,
+          cache_read_tokens: 76000,
+          output_tokens: 750,
+        }) + '\n',
+        'utf8',
+      )
+
+      const scanner = new LocalLogScanner()
+      const res = scanner.scan({ homeDir: tmpHome, scanWsl: false })
+      assert.equal(res.calls.length, 1)
+      assert.equal(res.calls[0].agent, 'agy')
+      assert.equal(res.calls[0].session, 'conv-orca-1')
+      assert.equal(res.calls[0].in, 5500)
+      assert.equal(res.calls[0].cache_read, 76000)
+      assert.equal(res.calls[0].out, 750)
+
+      // Adding root auth log attributes the call to that account email
+      const rootLogDir = path.join(tmpHome, 'AppData', 'Roaming', 'orca', 'agy-sessions', 'a1b2c3d4e5f60718', 'log')
+      fs.mkdirSync(rootLogDir, { recursive: true })
+      fs.writeFileSync(
+        path.join(rootLogDir, 'acp-server-20261210_143000-1234.log'),
+        'I1210 14:30:01 server_oauth.go:314] applyAuthResult: email=Alpha@Example.com, authMethod=consumer\n',
+        'utf8',
+      )
+      const attributed = scanner.scan({ homeDir: tmpHome, scanWsl: false })
+      assert.equal(attributed.calls[0].account, 'alpha@example.com')
+
+      // Multi-account timeline resolves chronologically
+      const tl = [
+        { ts: Date.parse('2026-12-10T01:00:00Z'), email: 'first@example.com' },
+        { ts: Date.parse('2026-12-10T05:00:00Z'), email: 'second@example.com' },
+      ]
+      assert.equal(resolveAgyAccountAt(tl, Date.parse('2026-12-10T02:30:00Z')), 'first@example.com')
+      assert.equal(resolveAgyAccountAt(tl, Date.parse('2026-12-10T06:00:00Z')), 'second@example.com')
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true })
+    }
   })
 })

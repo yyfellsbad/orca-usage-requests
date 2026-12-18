@@ -6,6 +6,7 @@ import path from 'node:path'
 import {
   hasActiveAgyTurn,
   loadProfileMeta,
+  parseOrcaAgyAccountsJson,
   parseTokenEmailFromLogText,
   readTokenIdentityFromLogs,
   saveProfileMeta,
@@ -115,5 +116,48 @@ describe('Antigravity account switcher helpers', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true })
     }
+  })
+
+  it('parses official orca account list and select JSON payloads cleanly', () => {
+    const listJson = JSON.stringify({
+      ok: true,
+      result: {
+        antigravity: {
+          accounts: [
+            { id: 'acc-1', email: 'Alpha@Example.com', updatedAt: 1797127954853 },
+            { id: 'acc-2', email: 'beta@example.com', updatedAt: 1797126686924 },
+          ],
+          activeAccountId: 'acc-1',
+          selectedAccountId: 'acc-1',
+          currentAccount: { email: 'Alpha@Example.com' },
+        },
+      },
+    })
+    const listParsed = parseOrcaAgyAccountsJson(listJson)
+    assert.equal(listParsed.available, true)
+    assert.equal(listParsed.accounts.length, 2)
+    assert.equal(listParsed.selectedEmail, 'alpha@example.com')
+    assert.equal(listParsed.currentEmail, 'alpha@example.com')
+
+    const selectJson = JSON.stringify({
+      ok: true,
+      result: {
+        accounts: [
+          { id: 'acc-1', email: 'alpha@example.com' },
+          { id: 'acc-2', email: 'beta@example.com' },
+        ],
+        activeAccountId: 'acc-2',
+        selectedAccountId: 'acc-2',
+        currentAccount: { email: 'beta@example.com' },
+      },
+    })
+    const selectParsed = parseOrcaAgyAccountsJson(selectJson)
+    assert.equal(selectParsed.available, true)
+    assert.equal(selectParsed.selectedEmail, 'beta@example.com')
+    assert.equal(selectParsed.activeEmail, 'beta@example.com')
+
+    const errParsed = parseOrcaAgyAccountsJson(JSON.stringify({ ok: false, error: { message: 'Account not found' } }))
+    assert.equal(errParsed.available, false)
+    assert.equal(errParsed.error, 'Account not found')
   })
 })

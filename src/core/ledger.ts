@@ -1,4 +1,9 @@
 import type {
+  AgyProfileQuotaCache,
+  AgyProfileWeeklyUsage,
+  HeatmapDay,
+  HeatmapQuery,
+  HeatmapResponse,
   LedgerQuery,
   LedgerResponse,
   ModelSpeedItem,
@@ -14,8 +19,9 @@ import type {
 } from '../protocol.ts'
 import { decodeSpan, median, rowFloorSpeed, rowSpeed, SPEED_MIN_TOKENS } from './metrics.ts'
 
-const DIMENSIONS: readonly SplitDimension[] = ['model', 'agent', 'provider', 'modelAt']
+const DIMENSIONS: readonly SplitDimension[] = ['model', 'agent', 'provider', 'account', 'modelAt']
 const DAY_MS = 86_400_000
+const WEEK_MS = 7 * DAY_MS
 const HOUR_MS = 3_600_000
 
 interface ZonedParts {
@@ -303,6 +309,8 @@ function dimKey(r: UsageRecord, dim: SplitDimension): { id: string; name: string
       return { id: r.agent, name: r.agentName }
     case 'provider':
       return { id: r.provider, name: r.providerName }
+    case 'account':
+      return r.account ? { id: r.account, name: r.account } : { id: '__unknown__', name: '未识别账号' }
     case 'model': {
       const m = r.served || r.model || 'unknown'
       return { id: m, name: m }
@@ -404,7 +412,7 @@ function buildSeries(rows: readonly UsageRecord[], win: PeriodWindow, fmt: Intl.
       decode_ms: 0,
       decode_n: 0,
       tps: 0,
-      by: { model: {}, agent: {}, provider: {}, modelAt: {} },
+      by: { model: {}, agent: {}, provider: {}, account: {}, modelAt: {} },
     }
     bySlot.set(s.key, pt)
     return pt
@@ -552,6 +560,10 @@ function matchesFilter(
   }
   if (omit !== 'agent' && query.agent && r.agent !== query.agent) return false
   if (omit !== 'provider' && query.provider && r.provider !== query.provider) return false
+  if (omit !== 'account' && query.account) {
+    const acct = r.account || '__unknown__'
+    if (acct !== query.account) return false
+  }
   if (omit !== 'model' && omit !== 'modelAt' && query.model) {
     const m = r.served || r.model
     if (m !== query.model && r.model !== query.model && r.req !== query.model) return false
@@ -560,7 +572,7 @@ function matchesFilter(
   if (query.status === 'retried') return false // local session logs do not record gateway retries
   if (query.q && query.q.trim()) {
     const needle = query.q.trim().toLowerCase()
-    const hay = `${r.model} ${r.served} ${r.req} ${r.agent} ${r.agentName} ${r.providerName} ${r.session} ${r.err || ''}`.toLowerCase()
+    const hay = `${r.model} ${r.served} ${r.req} ${r.agent} ${r.agentName} ${r.providerName} ${r.account || ''} ${r.session} ${r.err || ''}`.toLowerCase()
     if (!hay.includes(needle)) return false
   }
   return true
@@ -614,6 +626,9 @@ export function queryLedger(
 
   const agents = collectOptions(inPeriod, (r) => ({ id: r.agent, name: r.agentName }))
   const providers = collectOptions(inPeriod, (r) => ({ id: r.provider, name: r.providerName }))
+  const accounts = collectOptions(inPeriod, (r) =>
+    r.account ? { id: r.account, name: r.account } : { id: '', name: '' },
+  )
   const models = collectOptions(
     inPeriod.filter((r) => matchesFilter(r, query, fmt, 'model')),
     (r) => {
@@ -641,12 +656,75 @@ export function queryLedger(
     chartBy,
     agents,
     providers,
+    accounts,
     models,
     speeds,
     providerSpeeds,
     speedMin: SPEED_MIN_TOKENS,
     scanStats,
   }
+}
+
+export const HEATMAP_WEEKS = 53
+
+export function queryHeatmap(
+  allRecords: readonly UsageRecord[],
+  query: HeatmapQuery = {},
+  nowMs = Date.now(),
+): HeatmapResponse {
+  const tz = safeTimezone(query.tz)
+  const fmt = makeFormatter(tz)
+  const to = getZonedParts(nowMs, fmt).dayKey
+  const from = addDaysKey(weekStartKey(to), -7 * (HEATMAP_WEEKS - 1))
+  const startMs = zonedMidnightMs(from, fmt)
+  const endMs = zonedMidnightMs(addDaysKey(to, 1), fmt) - 1
+
+  const filterQuery: LedgerQuery = {
+    period: 'all',
+    tz,
+    agent: query.agent,
+    provider: query.provider,
+    account: query.account,
+    model: query.model,
+    status: query.status,
+    q: query.q,
+  }
+
+  const byDay = new Map<string, { date: string; calls: number; tokens: number; cost: number; unpriced: number }>()
+  for (const r of allRecords) {
+    if (r.ts < startMs || r.ts > endMs) continue
+    if (!matchesFilter(r, filterQuery, fmt, 'day')) continue
+    const dayKey = getZonedParts(r.ts, fmt).dayKey
+    if (dayKey < from || dayKey > to) continue
+    let d = byDay.get(dayKey)
+    if (!d) {
+      d = { date: dayKey, calls: 0, tokens: 0, cost: 0, unpriced: 0 }
+      byDay.set(dayKey, d)
+    }
+    const tok = r.in + r.out + r.cache_read + r.cache_write
+    d.calls += 1
+    d.tokens += tok
+    if (r.priced) {
+      d.cost += r.cost
+    } else if (tok > 0) {
+      d.unpriced += 1
+    }
+  }
+
+  const days: HeatmapDay[] = Array.from(byDay.values())
+    .sort((a, b) => a.date.localeCompare(b.date))
+    .map((d) => {
+      const item: HeatmapDay = {
+        date: d.date,
+        calls: d.calls,
+        tokens: d.tokens,
+        cost: Number(d.cost.toFixed(6)),
+      }
+      if (d.unpriced > 0) item.unpriced = d.unpriced
+      return item
+    })
+
+  return { from, to, days }
 }
 
 export function filterMatchingRecords(
@@ -658,4 +736,81 @@ export function filterMatchingRecords(
   const fmt = makeFormatter(tz)
   const win = resolvePeriodWindow(query.period || 'today', tz, nowMs, allRecords)
   return allRecords.filter((r) => r.ts >= win.startMs && r.ts <= win.endMs && matchesFilter(r, query, fmt))
+}
+
+/**
+ * Computes rolling 7-day token usage (and current 7-day quota cycle usage when a future
+ * Gemini weekly `resetsAt` is known) for a single authenticated account email.
+ */
+export function computeAccountWeeklyUsage(
+  allRecords: readonly UsageRecord[],
+  email: string,
+  quotaCache?: AgyProfileQuotaCache,
+  nowMs = Date.now(),
+): AgyProfileWeeklyUsage {
+  const norm = email.trim().toLowerCase()
+  const cutoff7d = nowMs - WEEK_MS
+
+  let cycleStartAt: number | undefined
+  if (quotaCache?.buckets?.length) {
+    const weekly = quotaCache.buckets.find(
+      (b) => !/claude|gpt|3p/i.test(b.group) && !b.id.startsWith('3p-') && (b.window === 'weekly' || b.id === 'gemini-weekly'),
+    )
+    if (weekly?.resetsAt && weekly.resetsAt > nowMs) {
+      cycleStartAt = weekly.resetsAt - WEEK_MS
+    }
+  }
+
+  let tokens7d = 0
+  let input7d = 0
+  let output7d = 0
+  let cache7d = 0
+  let calls7d = 0
+  let cost7d = 0
+  let cycleTokens = 0
+  let cycleInput = 0
+  let cycleOutput = 0
+  let cycleCache = 0
+  let cycleCalls = 0
+  let cycleCost = 0
+
+  for (const r of allRecords) {
+    if (!r.account || r.account !== norm) continue
+    const tok = r.in + r.out + r.cache_read + r.cache_write
+    if (r.ts >= cutoff7d && r.ts <= nowMs) {
+      tokens7d += tok
+      input7d += r.in
+      output7d += r.out
+      cache7d += r.cache_read + r.cache_write
+      calls7d += 1
+      if (r.priced) cost7d += r.cost
+    }
+    if (cycleStartAt !== undefined && r.ts >= cycleStartAt && r.ts <= nowMs) {
+      cycleTokens += tok
+      cycleInput += r.in
+      cycleOutput += r.out
+      cycleCache += r.cache_read + r.cache_write
+      cycleCalls += 1
+      if (r.priced) cycleCost += r.cost
+    }
+  }
+
+  const res: AgyProfileWeeklyUsage = {
+    tokens7d,
+    input7d,
+    output7d,
+    cache7d,
+    calls7d,
+    cost7d: Number(cost7d.toFixed(6)),
+  }
+  if (cycleStartAt !== undefined) {
+    res.cycleTokens = cycleTokens
+    res.cycleInput = cycleInput
+    res.cycleOutput = cycleOutput
+    res.cycleCache = cycleCache
+    res.cycleCalls = cycleCalls
+    res.cycleCost = Number(cycleCost.toFixed(6))
+    res.cycleStartAt = cycleStartAt
+  }
+  return res
 }

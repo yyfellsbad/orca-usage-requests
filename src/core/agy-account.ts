@@ -19,6 +19,171 @@ const EMAIL_LOG_RE = /applyAuthResult:\s+email=([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+
 const ACTIVE_WAL_WINDOW_MS = 60_000
 const ACTIVE_TURN_WINDOW_MS = 15_000
 const PS_TIMEOUT_MS = 25_000
+const ORCA_CLI_TIMEOUT_MS = 20_000
+
+export interface OrcaAgyAccountEntry {
+  id: string
+  email: string
+  updatedAt?: number
+}
+
+export interface OrcaAgyAccountState {
+  available: boolean
+  accounts: OrcaAgyAccountEntry[]
+  selectedEmail: string | null
+  activeEmail: string | null
+  currentEmail: string | null
+  error?: string
+}
+
+function resolveOrcaExecutable(): string {
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    const candidate = path.join(process.env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin', 'orca.exe')
+    if (fs.existsSync(candidate)) return candidate
+  }
+  return 'orca'
+}
+
+function parseOrcaAgyPayload(raw: unknown): OrcaAgyAccountState {
+  if (!raw || typeof raw !== 'object') {
+    return { available: false, accounts: [], selectedEmail: null, activeEmail: null, currentEmail: null }
+  }
+  const root = raw as Record<string, unknown>
+  if (root.ok === false) {
+    const errObj = root.error as Record<string, unknown> | undefined
+    return {
+      available: false,
+      accounts: [],
+      selectedEmail: null,
+      activeEmail: null,
+      currentEmail: null,
+      error: typeof errObj?.message === 'string' ? errObj.message : 'orca account command failed',
+    }
+  }
+  const res = root.result as Record<string, unknown> | undefined
+  if (!res || typeof res !== 'object') {
+    return { available: false, accounts: [], selectedEmail: null, activeEmail: null, currentEmail: null }
+  }
+  // `orca account list --json` nests under `result.antigravity`; `orca account select --json` puts fields directly on `result`
+  const agy = (res.antigravity && typeof res.antigravity === 'object' ? res.antigravity : res) as Record<string, unknown>
+  if (!Array.isArray(agy.accounts)) {
+    return { available: false, accounts: [], selectedEmail: null, activeEmail: null, currentEmail: null }
+  }
+
+  const accounts: OrcaAgyAccountEntry[] = []
+  const byId = new Map<string, string>()
+  for (const item of agy.accounts) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const id = typeof rec.id === 'string' ? rec.id.trim() : ''
+    const email = typeof rec.email === 'string' ? rec.email.trim().toLowerCase() : ''
+    if (!id || !email) continue
+    byId.set(id, email)
+    accounts.push({
+      id,
+      email,
+      updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : undefined,
+    })
+  }
+
+  const selectedId = typeof agy.selectedAccountId === 'string' ? agy.selectedAccountId.trim() : ''
+  const activeId = typeof agy.activeAccountId === 'string' ? agy.activeAccountId.trim() : ''
+  const curObj = agy.currentAccount as Record<string, unknown> | undefined
+  const currentEmail =
+    curObj && typeof curObj.email === 'string' && curObj.email.trim() ? curObj.email.trim().toLowerCase() : null
+
+  return {
+    available: true,
+    accounts,
+    selectedEmail: (selectedId && byId.get(selectedId)) || null,
+    activeEmail: (activeId && byId.get(activeId)) || null,
+    currentEmail,
+  }
+}
+
+export function parseOrcaAgyAccountsJson(stdout: string): OrcaAgyAccountState {
+  const trimmed = stdout.trim()
+  if (!trimmed) {
+    return { available: false, accounts: [], selectedEmail: null, activeEmail: null, currentEmail: null }
+  }
+  const start = trimmed.indexOf('{')
+  const end = trimmed.lastIndexOf('}')
+  if (start >= 0 && end > start) {
+    try {
+      return parseOrcaAgyPayload(JSON.parse(trimmed.slice(start, end + 1)))
+    } catch {
+      // Fall through
+    }
+  }
+  return { available: false, accounts: [], selectedEmail: null, activeEmail: null, currentEmail: null }
+}
+
+function runOrcaAccountCli(args: string[]): Promise<OrcaAgyAccountState> {
+  return new Promise((resolve) => {
+    let child
+    try {
+      child = spawn(resolveOrcaExecutable(), args, {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch {
+      resolve({ available: false, accounts: [], selectedEmail: null, activeEmail: null, currentEmail: null })
+      return
+    }
+
+    let settled = false
+    let stdout = ''
+    let stderr = ''
+    const finish = (st: OrcaAgyAccountState) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(st)
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {
+        // ignore
+      }
+      finish({
+        available: false,
+        accounts: [],
+        selectedEmail: null,
+        activeEmail: null,
+        currentEmail: null,
+        error: 'orca account 命令超时',
+      })
+    }, ORCA_CLI_TIMEOUT_MS)
+
+    child.stdout?.on('data', (c: Buffer) => {
+      if (stdout.length < 512 * 1024) stdout += c.toString('utf8')
+    })
+    child.stderr?.on('data', (c: Buffer) => {
+      if (stderr.length < 16 * 1024) stderr += c.toString('utf8')
+    })
+    child.on('error', () => {
+      finish({ available: false, accounts: [], selectedEmail: null, activeEmail: null, currentEmail: null })
+    })
+    child.on('close', () => {
+      const parsed = parseOrcaAgyAccountsJson(stdout)
+      if (!parsed.available && !parsed.error && stderr.trim()) {
+        const tail = stderr.trim().split(/\r?\n/).filter(Boolean).pop()
+        if (tail) parsed.error = tail
+      }
+      finish(parsed)
+    })
+  })
+}
+
+export function listOrcaAgyAccounts(): Promise<OrcaAgyAccountState> {
+  return runOrcaAccountCli(['account', 'list', '--json'])
+}
+
+export function selectOrcaAgyAccount(email: string): Promise<OrcaAgyAccountState> {
+  return runOrcaAccountCli(['account', 'select', '--agent', 'antigravity', '--account', email.trim().toLowerCase(), '--json'])
+}
 
 interface ProfileMetaEntry {
   Email: string
@@ -39,6 +204,7 @@ function getPaths() {
     agyAppDataDir,
     agyInstallDir,
     geminiDir,
+    orcaAgySessionsDir: path.join(appData, 'orca', 'agy-sessions'),
     scopeFile: path.join(agyAppDataDir, 'credential-user-scope'),
     appStorage: path.join(agyAppDataDir, 'app_storage.json'),
     profileMetaFile: path.join(agyAppDataDir, 'account-switch-profiles.json'),
@@ -63,25 +229,27 @@ export function parseTokenEmailFromLogText(text: string): string | null {
 
 /**
  * Scans the newest `~/.gemini/antigravity-cli/log/*.log` files for `applyAuthResult: email=...`.
+ * Intentionally excludes per-chat `orca/agy-sessions/<id>/log` folders so other open chats
+ * bound to a different account never mask the active system credential identity.
  */
 export function readTokenIdentityFromLogs(sinceMs = 0, logDir = getPaths().logDir): { email: string; at: number } | null {
   try {
     if (!fs.existsSync(logDir)) return null
-    const files = fs
-      .readdirSync(logDir, { withFileTypes: true })
-      .filter((d) => d.isFile() && d.name.endsWith('.log'))
-      .map((d) => {
-        const full = path.join(logDir, d.name)
-        try {
-          const st = fs.statSync(full)
-          return { full, mtimeMs: st.mtimeMs, size: st.size }
-        } catch {
-          return null
+    const candidates: { full: string; mtimeMs: number; size: number }[] = []
+    for (const d of fs.readdirSync(logDir, { withFileTypes: true })) {
+      if (!d.isFile() || !d.name.endsWith('.log')) continue
+      const full = path.join(logDir, d.name)
+      try {
+        const st = fs.statSync(full)
+        if (st.size > 0 && st.mtimeMs >= sinceMs) {
+          candidates.push({ full, mtimeMs: st.mtimeMs, size: st.size })
         }
-      })
-      .filter((x): x is { full: string; mtimeMs: number; size: number } => Boolean(x && x.size > 0 && x.mtimeMs >= sinceMs))
-      .sort((a, b) => b.mtimeMs - a.mtimeMs)
-      .slice(0, 20)
+      } catch {
+        // ignore
+      }
+    }
+
+    const files = candidates.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 24)
 
     for (const f of files) {
       try {
@@ -108,43 +276,27 @@ export function readTokenIdentityFromLogs(sinceMs = 0, logDir = getPaths().logDi
   return null
 }
 
-/**
- * Checks whether an Antigravity Desktop or CLI conversation turn is actively under way:
- * 1. Non-empty SQLite WAL files (`conversations/*.db-wal`, size > 0, modified within 60s)
- *    across `~/.gemini/{antigravity,antigravity-insiders,antigravity-cli}` — ignores empty 0-byte
- *    WALs left by read-only SQLite opens (matching Magpie's `agyTurnWithin`).
- * 2. Recent CLI transcript writes (`brain/<id>/.system_generated/logs/transcript.jsonl`, within 15s).
- */
-export function hasActiveAgyTurn(
-  options: { geminiDir?: string; brainDir?: string; nowMs?: number } = {},
-): boolean {
-  const defaults = getPaths()
-  const geminiDir = options.geminiDir ?? defaults.geminiDir
-  const brainDir = options.brainDir ?? defaults.brainDir
-  const nowMs = options.nowMs ?? Date.now()
-
-  // 1. Magpie-style non-empty conversations/*.db-wal check (60s window)
-  for (const app of ['antigravity', 'antigravity-insiders', 'antigravity-cli']) {
-    const convDir = path.join(geminiDir, app, 'conversations')
-    try {
-      if (!fs.existsSync(convDir)) continue
-      for (const e of fs.readdirSync(convDir, { withFileTypes: true })) {
-        if (!e.isFile() || !e.name.endsWith('.db-wal')) continue
-        try {
-          const st = fs.statSync(path.join(convDir, e.name))
-          if (st.size > 0 && nowMs - st.mtimeMs < ACTIVE_WAL_WINDOW_MS) {
-            return true
-          }
-        } catch {
-          // ignore
+function hasRecentWalInDir(convDir: string, nowMs: number): boolean {
+  try {
+    if (!fs.existsSync(convDir)) return false
+    for (const e of fs.readdirSync(convDir, { withFileTypes: true })) {
+      if (!e.isFile() || !e.name.endsWith('.db-wal')) continue
+      try {
+        const st = fs.statSync(path.join(convDir, e.name))
+        if (st.size > 0 && nowMs - st.mtimeMs < ACTIVE_WAL_WINDOW_MS) {
+          return true
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
+  } catch {
+    // ignore
   }
+  return false
+}
 
-  // 2. CLI transcript write check (15s window)
+function hasRecentTranscriptInBrain(brainDir: string, nowMs: number): boolean {
   try {
     if (!fs.existsSync(brainDir)) return false
     for (const d of fs.readdirSync(brainDir, { withFileTypes: true })) {
@@ -162,6 +314,56 @@ export function hasActiveAgyTurn(
     }
   } catch {
     // ignore
+  }
+  return false
+}
+
+/**
+ * Checks whether an Antigravity Desktop or CLI conversation turn is actively under way:
+ * 1. Non-empty SQLite WAL files (`conversations/*.db-wal`, size > 0, modified within 60s)
+ *    across `~/.gemini/{antigravity,antigravity-insiders,antigravity-cli}` and Orca `agy-sessions`.
+ * 2. Recent CLI transcript writes (`brain/<id>/.system_generated/logs/transcript*.jsonl`, within 15s).
+ */
+export function hasActiveAgyTurn(
+  options: { geminiDir?: string; brainDir?: string; orcaSessionsDir?: string; nowMs?: number } = {},
+): boolean {
+  const defaults = getPaths()
+  const geminiDir = options.geminiDir ?? defaults.geminiDir
+  const brainDir = options.brainDir ?? defaults.brainDir
+  const orcaSessionsDir =
+    options.orcaSessionsDir !== undefined
+      ? options.orcaSessionsDir
+      : options.geminiDir || options.brainDir
+        ? ''
+        : defaults.orcaAgySessionsDir
+  const nowMs = options.nowMs ?? Date.now()
+
+  // 1. Magpie-style non-empty conversations/*.db-wal check (60s window)
+  for (const app of ['antigravity', 'antigravity-insiders', 'antigravity-cli']) {
+    if (hasRecentWalInDir(path.join(geminiDir, app, 'conversations'), nowMs)) {
+      return true
+    }
+  }
+
+  // 2. CLI transcript write check (15s window)
+  if (hasRecentTranscriptInBrain(brainDir, nowMs)) {
+    return true
+  }
+
+  // 3. Orca isolated agy-sessions WAL + transcript check
+  if (orcaSessionsDir) {
+    try {
+      if (fs.existsSync(orcaSessionsDir)) {
+        for (const d of fs.readdirSync(orcaSessionsDir, { withFileTypes: true })) {
+          if (!d.isDirectory()) continue
+          const root = path.join(orcaSessionsDir, d.name)
+          if (hasRecentWalInDir(path.join(root, 'conversations'), nowMs)) return true
+          if (hasRecentTranscriptInBrain(path.join(root, 'brain'), nowMs)) return true
+        }
+      }
+    } catch {
+      // ignore
+    }
   }
   return false
 }
@@ -680,12 +882,13 @@ function normalizeArray<T>(val: T[] | T | undefined | null): T[] {
 }
 
 function buildStatusFromBridge(
-  bridge: PsBridgeResult,
-  options: { freshSinceMs?: number; overrideTokenEmail?: string | null } = {},
+  bridge: PsBridgeResult | null,
+  options: { freshSinceMs?: number; overrideTokenEmail?: string | null; orcaState?: OrcaAgyAccountState | null } = {},
 ): AgyAccountStatus {
-  const activeCredPresent = Boolean(bridge.active)
-  const vaultTargets = normalizeArray(bridge.vaultTargets)
-  const runningProcesses = normalizeArray(bridge.processes)
+  const orcaState = options.orcaState?.available ? options.orcaState : null
+  const activeCredPresent = Boolean(bridge?.active || orcaState?.currentEmail || orcaState?.activeEmail)
+  const vaultTargets = normalizeArray(bridge?.vaultTargets)
+  const runningProcesses = normalizeArray(bridge?.processes)
 
   const vaultEmails = new Set<string>()
   for (const target of vaultTargets) {
@@ -695,74 +898,100 @@ function buildStatusFromBridge(
     }
   }
 
+  const orcaEmails = new Set<string>()
+  const orcaUpdatedAt = new Map<string, number>()
+  if (orcaState) {
+    for (const acc of orcaState.accounts) {
+      orcaEmails.add(acc.email)
+      if (acc.updatedAt) orcaUpdatedAt.set(acc.email, acc.updatedAt)
+    }
+  }
+
   const meta = loadProfileMeta()
-  const allEmails = new Set<string>([...vaultEmails, ...Object.keys(meta)])
+  const allEmails = new Set<string>([...orcaEmails, ...vaultEmails, ...Object.keys(meta)])
   const profiles: AgySavedProfile[] = Array.from(allEmails)
     .sort()
     .map((email) => {
       const m = meta[email]
+      const inOrca = orcaEmails.has(email)
       const prof: AgySavedProfile = {
         email,
-        hasVaultCred: vaultEmails.has(email),
+        hasVaultCred: vaultEmails.has(email) || inOrca,
+        orcaManaged: inOrca || undefined,
       }
       if (m?.Alias) prof.alias = m.Alias
       if (m?.ScopeHash) prof.scopeHash = m.ScopeHash
-      if (m?.SavedAt) prof.savedAt = m.SavedAt
+      if (m?.SavedAt) {
+        prof.savedAt = m.SavedAt
+      } else {
+        const ts = orcaUpdatedAt.get(email)
+        if (ts) prof.savedAt = new Date(ts).toISOString().replace('T', ' ').slice(0, 19)
+      }
       return prof
     })
 
   let tokenEmail: string | null
   if (options.overrideTokenEmail !== undefined) {
     tokenEmail = activeCredPresent ? options.overrideTokenEmail : null
+  } else if (orcaState?.currentEmail || orcaState?.activeEmail) {
+    tokenEmail = orcaState.currentEmail || orcaState.activeEmail
   } else {
     const freshToken = options.freshSinceMs ? readTokenIdentityFromLogs(options.freshSinceMs) : null
     const token = freshToken || readTokenIdentityFromLogs(0)
     tokenEmail = activeCredPresent && token ? token.email : null
   }
-  const uiLabelEmail = readUiLabel()
-  const scopeHash = readScopeHash()
+  const uiLabelEmail = process.platform === 'win32' ? readUiLabel() : null
+  const scopeHash = process.platform === 'win32' ? readScopeHash() : null
   const mismatch = Boolean(activeCredPresent && tokenEmail && uiLabelEmail && tokenEmail !== uiLabelEmail)
 
   const status: AgyAccountStatus = {
-    supported: true,
+    supported: process.platform === 'win32' || Boolean(orcaState && orcaState.accounts.length > 0),
     activeCredPresent,
     tokenEmail,
     uiLabelEmail,
     mismatch,
     scopeHash,
+    orcaManaged: Boolean(orcaState && orcaState.accounts.length > 0),
+    orcaSelectedEmail: orcaState?.selectedEmail || orcaState?.activeEmail || null,
     profiles,
     runningProcesses,
     activeTurnWarning: runningProcesses.length > 0 && hasActiveAgyTurn(),
     checkedAt: Date.now(),
   }
-  if (!bridge.ok && bridge.error) status.error = bridge.error
+  if (bridge && !bridge.ok && bridge.error && !orcaState) status.error = bridge.error
   return status
 }
 
 export async function getAgyAccountStatus(options: { probe?: boolean; agyPath?: string } = {}): Promise<AgyAccountStatus> {
-  if (process.platform !== 'win32') {
-    return {
-      supported: false,
-      activeCredPresent: false,
-      tokenEmail: null,
-      uiLabelEmail: null,
-      mismatch: false,
-      scopeHash: null,
-      profiles: [],
-      runningProcesses: [],
-      activeTurnWarning: false,
-      checkedAt: Date.now(),
-      error: 'Antigravity 账号切换目前仅支持 Windows 凭据管理器',
-    }
-  }
-
   const probeStart = Date.now() - 2000
   if (options.probe) {
     await fetchAgyQuota(options.agyPath).catch(() => null)
   }
 
-  const bridge = await runPsBridge({ ORCA_AGY_ACTION: 'inspect' })
-  return buildStatusFromBridge(bridge, { freshSinceMs: options.probe ? probeStart : 0 })
+  const [orcaState, bridge] = await Promise.all([
+    listOrcaAgyAccounts().catch(() => null),
+    process.platform === 'win32' ? runPsBridge({ ORCA_AGY_ACTION: 'inspect' }) : Promise.resolve(null),
+  ])
+
+  if (process.platform !== 'win32' && (!orcaState || !orcaState.available || orcaState.accounts.length === 0)) {
+    return {
+      supported: false,
+      activeCredPresent: Boolean(orcaState?.currentEmail),
+      tokenEmail: orcaState?.currentEmail || null,
+      uiLabelEmail: null,
+      mismatch: false,
+      scopeHash: null,
+      orcaManaged: false,
+      orcaSelectedEmail: null,
+      profiles: [],
+      runningProcesses: [],
+      activeTurnWarning: false,
+      checkedAt: Date.now(),
+      error: '在非 Windows 平台请先在 Orca Settings → Accounts 添加 Antigravity 账号',
+    }
+  }
+
+  return buildStatusFromBridge(bridge, { freshSinceMs: options.probe ? probeStart : 0, orcaState })
 }
 
 export async function saveActiveAgyProfile(options: {
@@ -831,13 +1060,70 @@ export async function switchAgyAccount(options: {
   stopProcesses?: boolean
   agyPath?: string
 }): Promise<AgySwitchResult> {
-  if (process.platform !== 'win32') {
-    return { ok: false, message: '仅支持 Windows 凭据管理器' }
-  }
-
   const targetEmail = options.email.trim().toLowerCase()
   if (!targetEmail) {
     return { ok: false, message: '目标账号邮箱不能为空' }
+  }
+
+  // Unified Path A: If the target account is managed by Orca (`orca account list`), switch through the official
+  // `orca account select --agent antigravity` CLI so Orca Settings → Accounts, new launches, and `gemini:antigravity`
+  // all stay 100% unified (never overwritten back by Orca's `restoresSelectionAtLaunch`).
+  const orcaBefore = await listOrcaAgyAccounts().catch(() => null)
+  const inOrca = Boolean(orcaBefore?.available && orcaBefore.accounts.some((a) => a.email === targetEmail))
+  if (inOrca) {
+    const sel = await selectOrcaAgyAccount(targetEmail)
+    if (!sel.available) {
+      return {
+        ok: false,
+        message: `Orca 统一切换失败：${sel.error || '请确认 Orca 正在运行'}`,
+      }
+    }
+
+    // Keep Antigravity Desktop IDE UI label synced on Windows so "标签不一致" never appears
+    const paths = getPaths()
+    if (process.platform === 'win32') {
+      writeUiLabel(targetEmail, paths.appStorage)
+    }
+
+    const probeStart = Date.now() - 2000
+    const [probe, bridge] = await Promise.all([
+      fetchAgyQuota(options.agyPath),
+      process.platform === 'win32' ? runPsBridge({ ORCA_AGY_ACTION: 'inspect' }) : Promise.resolve(null),
+    ])
+    const landed = readTokenIdentityFromLogs(probeStart)
+    const landedEmail = sel.currentEmail || landed?.email || targetEmail
+    const quota: AgyQuotaSnapshot = probe.ok
+      ? { reading: probe.reading, updatedAt: Date.now(), error: null }
+      : { reading: null, updatedAt: Date.now(), error: probe.error }
+    const status = buildStatusFromBridge(bridge, { overrideTokenEmail: landedEmail, orcaState: sel })
+
+    if (!probe.ok) {
+      return {
+        ok: false,
+        switchedTo: targetEmail,
+        quota,
+        status,
+        message: `Orca 已切换至 ${targetEmail}，但实时额度校验失败：${probe.error}`,
+      }
+    }
+
+    const extras: string[] = ['Orca 已同步']
+    const qSum = summarizeAgyQuota(probe.reading)
+    if (qSum) extras.push(qSum)
+    const hasIdeOpen = status.runningProcesses.some((p) => p.role.includes('IDE'))
+    if (hasIdeOpen) extras.push('桌面端重启后生效')
+    return {
+      ok: true,
+      switchedTo: landedEmail,
+      quota,
+      status,
+      message: `已统一切换至 ${landedEmail}（${extras.join(' · ')}）`,
+    }
+  }
+
+  // Fallback Path B: Windows Credential Manager local vault for accounts not yet added to Orca Settings → Accounts
+  if (process.platform !== 'win32') {
+    return { ok: false, message: `Orca 中未找到 ${targetEmail}，请先在 Orca Settings → Accounts 添加该账号` }
   }
 
   const prevIdentity = readTokenIdentityFromLogs(0)

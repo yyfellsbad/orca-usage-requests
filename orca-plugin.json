@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "usage-requests",
   "name": "Usage Requests",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Standalone AI agent usage & requests observability sidebar: KPI cards, stacked bar/line trend charts, model & provider breakdowns, speed rankings, responsive request table, detail view, CSV export, and status bar summary.",
   "license": "MIT",
   "engines": {
@@ -109,6 +109,23 @@
         "type": "string",
         "default": "agy",
         "placeholder": "agy"
+      },
+      {
+        "key": "autoWakeupModel",
+        "title": "7d Auto Wake-up model",
+        "description": "Lightweight Gemini model used when automatically starting the next 7-day quota cycle after reset.",
+        "type": "string",
+        "default": "gemini-4-hydrogen-low",
+        "placeholder": "gemini-4-hydrogen-low"
+      },
+      {
+        "key": "themeAccent",
+        "title": "Sidebar theme palette",
+        "description": "Accent color palette for KPI cards, concentric quota rings, charts, and activity heatmap.",
+        "type": "string",
+        "default": "default",
+        "enum": ["default", "sakura", "ocean", "violet", "amber", "matcha"],
+        "enumLabels": ["Default Emerald", "Sakura Pink (樱花粉)", "Ocean Cyan (晴海蓝)", "Aurora Violet (极光紫)", "Amber Sunset (琥珀落日)", "Matcha Forest (抹茶森绿)"]
       }
     ]
   }

@@ -6,6 +6,8 @@ export interface ParsedCall {
   agentName: string
   provider: string
   providerName: string
+  /** Optional authenticated account email (e.g. Antigravity Google email). */
+  account?: string
   req: string
   model: string
   served: string

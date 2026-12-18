@@ -7,7 +7,11 @@ import type {
   AgyQuotaSnapshot,
   AgySaveProfileResult,
   AgySwitchResult,
+  AgyWakeupResult,
+  AgyWakeupState,
   CsvExportResult,
+  HeatmapQuery,
+  HeatmapResponse,
   LedgerQuery,
   LedgerResponse,
   LedgerUpdatedEvent,
@@ -15,6 +19,7 @@ import type {
   PluginConfig,
   RefreshResult,
   ScanStats,
+  ThemeAccent,
   UsageRecord,
 } from './protocol.ts'
 import './protocol.ts'
@@ -27,14 +32,18 @@ import {
   switchAgyAccount,
 } from './core/agy-account.ts'
 import {
+  DEFAULT_WAKEUP_MODEL,
   fetchAgyQuota,
+  findGeminiWeeklyBucket,
+  needsWeeklyWakeup,
   statusBarQuotaText,
   statusBarQuotaTone,
   summarizeAgyQuota,
   toProfileQuotaCache,
+  wakeAgyWeeklyCycle,
 } from './core/agy-quota.ts'
 import { serializeLedgerCsv } from './core/csv.ts'
-import { filterMatchingRecords, queryLedger } from './core/ledger.ts'
+import { computeAccountWeeklyUsage, filterMatchingRecords, queryHeatmap, queryLedger } from './core/ledger.ts'
 import { allTokensOf } from './core/metrics.ts'
 import { priceCall } from './core/pricing.ts'
 import { LocalLogScanner } from './parsers/index.ts'
@@ -48,13 +57,20 @@ const DEFAULT_CONFIG: PluginConfig = {
   scanWsl: true,
   extraLogDirs: '',
   agyPath: 'agy',
+  autoWakeupModel: DEFAULT_WAKEUP_MODEL,
+  themeAccent: 'default',
 }
 
 const MIN_AUTO_RESCAN_MS = 2000
+const QUERY_STALE_RESCAN_MS = 15_000
 const MAX_CSV_BYTES = 900_000
 const MAX_TOOLTIP_LENGTH = 256
 const QUOTA_CACHE_KEY = 'agy.quota.cache.v1'
 const ACCOUNT_QUOTAS_CACHE_KEY = 'agy.accountQuotas.v1'
+const WAKEUP_STATE_KEY = 'agy.wakeup.state.v1'
+const WAKEUP_AFTER_RESET_DELAY_MS = 90_000
+const WAKEUP_COOLDOWN_MS = 60 * 60 * 1000
+const MAX_TIMEOUT_MS = 2_000_000_000
 
 function formatCompactCount(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return '0'
@@ -90,7 +106,31 @@ function parseConfig(raw: Record<string, unknown>): PluginConfig {
   const scanWsl = typeof raw.scanWsl === 'boolean' ? raw.scanWsl : DEFAULT_CONFIG.scanWsl
   const extraLogDirs = typeof raw.extraLogDirs === 'string' ? raw.extraLogDirs : DEFAULT_CONFIG.extraLogDirs
   const agyPath = typeof raw.agyPath === 'string' && raw.agyPath.trim() ? raw.agyPath.trim() : DEFAULT_CONFIG.agyPath
-  return { defaultPeriod, refreshIntervalSec, currency, cnyRate, inUncached, scanWsl, extraLogDirs, agyPath }
+  const autoWakeupModel =
+    typeof raw.autoWakeupModel === 'string' && raw.autoWakeupModel.trim()
+      ? raw.autoWakeupModel.trim()
+      : DEFAULT_CONFIG.autoWakeupModel
+  const rawTheme = raw.themeAccent
+  const themeAccent: ThemeAccent =
+    rawTheme === 'sakura' ||
+    rawTheme === 'ocean' ||
+    rawTheme === 'violet' ||
+    rawTheme === 'amber' ||
+    rawTheme === 'matcha'
+      ? rawTheme
+      : 'default'
+  return {
+    defaultPeriod,
+    refreshIntervalSec,
+    currency,
+    cnyRate,
+    inUncached,
+    scanWsl,
+    extraLogDirs,
+    agyPath,
+    autoWakeupModel,
+    themeAccent,
+  }
 }
 
 function clampTooltip(text: string): string {
@@ -104,6 +144,7 @@ function toPureJson<T>(value: T): T {
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let initTimer: ReturnType<typeof setTimeout> | null = null
+let wakeupTimer: ReturnType<typeof setTimeout> | null = null
 let activeDisposables: { dispose(): void }[] = []
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
@@ -124,6 +165,211 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let accountQuotas: Record<string, AgyProfileQuotaCache> = {}
   let activeAccountEmail: string | null = null
   let lastAccountStatus: AgyAccountStatus | null = null
+  let wakeupState: AgyWakeupState = {
+    enabled: false,
+    model: DEFAULT_CONFIG.autoWakeupModel,
+    inProgress: false,
+    nextScheduledAt: null,
+    lastAt: null,
+    lastEmail: null,
+    lastOk: null,
+    lastTrigger: null,
+    lastMessage: null,
+  }
+  let wakeupAttemptByEmail: Record<string, number> = {}
+  let wakeupInflight: Promise<AgyWakeupResult> | null = null
+
+  function emitWakeupState(): AgyWakeupState {
+    const clean = toPureJson({
+      ...wakeupState,
+      model: config.autoWakeupModel,
+    })
+    orca.panels.post('wakeup.updated', clean)
+    return clean
+  }
+
+  async function persistWakeupState(): Promise<void> {
+    try {
+      await orca.storage.set(
+        WAKEUP_STATE_KEY,
+        toPureJson({
+          enabled: wakeupState.enabled,
+          lastAt: wakeupState.lastAt,
+          lastEmail: wakeupState.lastEmail,
+          lastOk: wakeupState.lastOk,
+          lastTrigger: wakeupState.lastTrigger,
+          lastMessage: wakeupState.lastMessage,
+          attemptByEmail: wakeupAttemptByEmail,
+        }) as unknown as Record<string, never>,
+      )
+    } catch {
+      // Ignore storage write issues
+    }
+  }
+
+  function scheduleWakeupCheck(delayOverrideMs?: number): void {
+    if (wakeupTimer) {
+      clearTimeout(wakeupTimer)
+      wakeupTimer = null
+    }
+    if (!wakeupState.enabled) {
+      if (wakeupState.nextScheduledAt !== null) {
+        wakeupState.nextScheduledAt = null
+        emitWakeupState()
+      }
+      return
+    }
+
+    const now = Date.now()
+    const check = needsWeeklyWakeup(quotaSnapshot.reading, now)
+
+    if (check.needed) {
+      const waitMs = delayOverrideMs ?? 1500
+      wakeupState.nextScheduledAt = now + waitMs
+      emitWakeupState()
+      wakeupTimer = setTimeout(() => {
+        wakeupTimer = null
+        void maybeAutoWakeup().catch(() => {})
+      }, waitMs)
+      return
+    }
+
+    if (check.resetsAt && check.resetsAt > now) {
+      const targetAt = check.resetsAt + WAKEUP_AFTER_RESET_DELAY_MS
+      wakeupState.nextScheduledAt = targetAt
+      emitWakeupState()
+      const delay = Math.min(Math.max(1000, targetAt - now), MAX_TIMEOUT_MS)
+      wakeupTimer = setTimeout(() => {
+        wakeupTimer = null
+        if (Date.now() < targetAt) {
+          scheduleWakeupCheck()
+        } else {
+          void maybeAutoWakeup().catch(() => {})
+        }
+      }, delay)
+      return
+    }
+
+    if (wakeupState.nextScheduledAt !== null) {
+      wakeupState.nextScheduledAt = null
+      emitWakeupState()
+    }
+  }
+
+  async function performActiveWakeup(trigger: 'auto' | 'manual', emailHint?: string | null): Promise<AgyWakeupResult> {
+    if (wakeupInflight) return wakeupInflight
+    const run = (async (): Promise<AgyWakeupResult> => {
+      const email =
+        emailHint?.trim().toLowerCase() || activeAccountEmail || readTokenIdentityFromLogs(0)?.email || 'active'
+      wakeupState.inProgress = true
+      emitWakeupState()
+
+      try {
+        if (trigger === 'auto') {
+          wakeupAttemptByEmail[email] = Date.now()
+          void persistWakeupState()
+        }
+
+        const execRes = await wakeAgyWeeklyCycle(config.agyPath, config.autoWakeupModel)
+        const now = Date.now()
+        if (!execRes.ok) {
+          const msg = `7d 唤醒失败：${execRes.error || '未知错误'}`
+          wakeupState.lastAt = now
+          wakeupState.lastEmail = email === 'active' ? null : email
+          wakeupState.lastOk = false
+          wakeupState.lastTrigger = trigger
+          wakeupState.lastMessage = msg
+          wakeupState.inProgress = false
+          void persistWakeupState()
+          const st = emitWakeupState()
+          orca.log(`quota.agy.wakeup trigger=${trigger} email=${email} ok=false msg=${msg}`)
+          return { ok: false, woke: false, email: email === 'active' ? undefined : email, wakeup: st, message: msg }
+        }
+
+        // Wait briefly for backend quota window to register, then refresh live /usage
+        await new Promise((r) => setTimeout(r, 2500))
+        const snap = await refreshAgyQuota({ skipWakeupSchedule: true })
+        const weekly = findGeminiWeeklyBucket(snap.reading)
+        const nextResetStr = weekly?.resetsAt
+          ? new Date(weekly.resetsAt).toLocaleString(undefined, {
+              month: '2-digit',
+              day: '2-digit',
+              hour: '2-digit',
+              minute: '2-digit',
+              hour12: false,
+            })
+          : null
+        const who = email === 'active' ? '当前账号' : email
+        const msg = nextResetStr
+          ? `已唤醒 ${who} 的 7d 周期（${execRes.modelUsed}），下次重置 ${nextResetStr}`
+          : `已发送 ${who} 唤醒请求（${execRes.modelUsed}），等待服务端同步下周期计时`
+
+        wakeupState.lastAt = Date.now()
+        wakeupState.lastEmail = email === 'active' ? null : email
+        wakeupState.lastOk = true
+        wakeupState.lastTrigger = trigger
+        wakeupState.lastMessage = msg
+        wakeupState.inProgress = false
+        wakeupAttemptByEmail[email] = wakeupState.lastAt
+        void persistWakeupState()
+        const st = emitWakeupState()
+        scheduleWakeupCheck()
+        orca.log(`quota.agy.wakeup trigger=${trigger} email=${email} ok=true model=${execRes.modelUsed} msg=${msg}`)
+        return {
+          ok: true,
+          woke: true,
+          email: email === 'active' ? undefined : email,
+          quota: snap,
+          status: lastAccountStatus ? toPureJson(lastAccountStatus) : undefined,
+          wakeup: st,
+          message: msg,
+        }
+      } finally {
+        if (wakeupState.inProgress) {
+          wakeupState.inProgress = false
+          emitWakeupState()
+        }
+      }
+    })()
+
+    wakeupInflight = run
+    try {
+      return await run
+    } finally {
+      wakeupInflight = null
+    }
+  }
+
+  async function maybeAutoWakeup(): Promise<void> {
+    if (!wakeupState.enabled || wakeupInflight) return
+    const now = Date.now()
+    let check = needsWeeklyWakeup(quotaSnapshot.reading, now)
+    if (!check.needed) {
+      scheduleWakeupCheck()
+      return
+    }
+
+    // Confirm live server state before spending a wake-up prompt
+    if (check.reason === 'expired' || now - quotaSnapshot.updatedAt > 60_000) {
+      await refreshAgyQuota({ skipWakeupSchedule: true })
+      check = needsWeeklyWakeup(quotaSnapshot.reading, Date.now())
+      if (!check.needed) {
+        scheduleWakeupCheck()
+        return
+      }
+    }
+
+    const email = activeAccountEmail || readTokenIdentityFromLogs(0)?.email || 'active'
+    const lastAttempt = wakeupAttemptByEmail[email] || 0
+    if (Date.now() - lastAttempt < WAKEUP_COOLDOWN_MS) {
+      // Avoid tight loops if Google's /usage lags behind reflecting the new timer
+      const remaining = WAKEUP_COOLDOWN_MS - (Date.now() - lastAttempt)
+      scheduleWakeupCheck(Math.max(60_000, remaining))
+      return
+    }
+
+    await performActiveWakeup('auto', email)
+  }
 
   async function persistAccountQuotas(): Promise<void> {
     try {
@@ -151,11 +397,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (st.activeCredPresent && st.tokenEmail && quotaSnapshot.reading && !accountQuotas[st.tokenEmail]) {
       recordAccountQuota(st.tokenEmail, quotaSnapshot.reading, quotaSnapshot.updatedAt || Date.now())
     }
+    const now = Date.now()
     const enriched: AgyAccountStatus = {
       ...st,
       profiles: st.profiles.map((p) => {
         const q = accountQuotas[p.email]
-        return q ? { ...p, lastQuota: q } : p
+        const weeklyUsage = computeAccountWeeklyUsage(records, p.email, q, now)
+        return q ? { ...p, lastQuota: q, weeklyUsage } : { ...p, weeklyUsage }
       }),
     }
     lastAccountStatus = enriched
@@ -164,9 +412,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   async function restoreCachedQuota(): Promise<void> {
     try {
-      const [saved, savedMap] = await Promise.all([
+      const [saved, savedMap, savedWakeup] = await Promise.all([
         orca.storage.get(QUOTA_CACHE_KEY),
         orca.storage.get(ACCOUNT_QUOTAS_CACHE_KEY),
+        orca.storage.get(WAKEUP_STATE_KEY),
       ])
       if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
         const s = saved as unknown as Partial<AgyQuotaSnapshot>
@@ -192,12 +441,34 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
         accountQuotas = out
       }
+      if (savedWakeup && typeof savedWakeup === 'object' && !Array.isArray(savedWakeup)) {
+        const w = savedWakeup as Record<string, unknown>
+        wakeupState = {
+          ...wakeupState,
+          enabled: typeof w.enabled === 'boolean' ? w.enabled : false,
+          model: config.autoWakeupModel,
+          lastAt: typeof w.lastAt === 'number' ? w.lastAt : null,
+          lastEmail: typeof w.lastEmail === 'string' ? w.lastEmail : null,
+          lastOk: typeof w.lastOk === 'boolean' ? w.lastOk : null,
+          lastTrigger: w.lastTrigger === 'auto' || w.lastTrigger === 'manual' ? w.lastTrigger : null,
+          lastMessage: typeof w.lastMessage === 'string' ? w.lastMessage : null,
+        }
+        if (w.attemptByEmail && typeof w.attemptByEmail === 'object' && !Array.isArray(w.attemptByEmail)) {
+          const attempts: Record<string, number> = {}
+          for (const [k, v] of Object.entries(w.attemptByEmail as Record<string, unknown>)) {
+            if (typeof v === 'number' && Number.isFinite(v)) {
+              attempts[k.trim().toLowerCase()] = v
+            }
+          }
+          wakeupAttemptByEmail = attempts
+        }
+      }
     } catch {
       // Ignore storage read issues
     }
   }
 
-  async function refreshAgyQuota(): Promise<AgyQuotaSnapshot> {
+  async function refreshAgyQuota(opts: { skipWakeupSchedule?: boolean } = {}): Promise<AgyQuotaSnapshot> {
     if (quotaInflight) return quotaInflight
     const run = (async () => {
       const probeStart = Date.now() - 2000
@@ -216,6 +487,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
         const liveEmail =
           readTokenIdentityFromLogs(probeStart)?.email || activeAccountEmail || readTokenIdentityFromLogs(0)?.email
+        if (liveEmail) activeAccountEmail = liveEmail
         if (liveEmail && recordAccountQuota(liveEmail, res.reading, now) && lastAccountStatus) {
           orca.panels.post('accounts.updated', toPureJson(enrichAccountStatus(lastAccountStatus)))
         }
@@ -229,6 +501,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const clean = toPureJson(quotaSnapshot)
       orca.panels.post('quota.updated', clean)
       void updateStatusBar(false)
+      if (!opts.skipWakeupSchedule) {
+        scheduleWakeupCheck()
+      }
       return clean
     })()
     quotaInflight = run
@@ -274,6 +549,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       lastScanAt: Date.now(),
       scanDurationMs: res.durationMs,
       agentsFound: res.agentsFound,
+    }
+
+    if (res.filesScanned > 0 && lastAccountStatus) {
+      orca.panels.post('accounts.updated', toPureJson(enrichAccountStatus(lastAccountStatus)))
     }
 
     return {
@@ -343,7 +622,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         try {
           const res = runScan(false)
           if (res.filesScanned > 0) {
-            void updateStatusBar(true)
+            void updateStatusBar(false).then((ev) => {
+              orca.panels.post('ledger.updated', toPureJson(ev))
+            })
           }
           // Refresh Antigravity quota on the same cadence (with 5s jitter tolerance)
           if (quotaSnapshot.updatedAt === 0 || Date.now() - quotaSnapshot.updatedAt >= Math.max(0, intervalMs - 5000)) {
@@ -371,17 +652,32 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (key === 'refreshIntervalSec') {
       resetPollTimer()
     }
+    if (key === 'autoWakeupModel') {
+      wakeupState.model = config.autoWakeupModel
+      emitWakeupState()
+    }
+    orca.panels.post('config.updated', toPureJson(config))
     const ev = await updateStatusBar(false)
     orca.panels.post('ledger.updated', toPureJson(ev))
   })
 
   // Panel RPC handlers
   const hQuery = orca.panels.handle('ledger.query', async (input: LedgerQuery): Promise<LedgerResponse> => {
+    if (scanStats.lastScanAt === 0 || Date.now() - scanStats.lastScanAt >= QUERY_STALE_RESCAN_MS) {
+      const res = runScan(false)
+      if (res.filesScanned > 0 || scanStats.lastScanAt === 0) {
+        void updateStatusBar(false)
+      }
+    }
+    return toPureJson(queryLedger(records, input || { period: config.defaultPeriod }, scanStats))
+  })
+
+  const hHeatmap = orca.panels.handle('ledger.heatmap', async (input: HeatmapQuery): Promise<HeatmapResponse> => {
     if (scanStats.lastScanAt === 0) {
       runScan(false)
       void updateStatusBar(false)
     }
-    return toPureJson(queryLedger(records, input || { period: config.defaultPeriod }, scanStats))
+    return toPureJson(queryHeatmap(records, input || {}))
   })
 
   const hRefresh = orca.panels.handle('ledger.refresh', async (input): Promise<RefreshResult> => {
@@ -415,6 +711,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const hConfig = orca.panels.handle('config.get', async (): Promise<PluginConfig> => {
     return toPureJson(await loadConfig())
+  })
+
+  const hSetTheme = orca.panels.handle('config.setTheme', async (input): Promise<PluginConfig> => {
+    const raw = input?.themeAccent
+    const next: ThemeAccent =
+      raw === 'sakura' || raw === 'ocean' || raw === 'violet' || raw === 'amber' || raw === 'matcha' ? raw : 'default'
+    try {
+      await orca.settings.set('themeAccent', next)
+    } catch {
+      // Ignore if settings API unavailable in test host
+    }
+    config = { ...config, themeAccent: next }
+    const clean = toPureJson(config)
+    orca.panels.post('config.updated', clean)
+    return clean
   })
 
   const hQuota = orca.panels.handle('quota.agy.get', async (input): Promise<AgyQuotaSnapshot> => {
@@ -477,6 +788,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       orca.panels.post('quota.updated', toPureJson(quotaSnapshot))
       void updateStatusBar(false)
+      scheduleWakeupCheck()
     }
     if (res.status) {
       res.status = enrichAccountStatus(res.status)
@@ -514,12 +826,108 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       quotaSnapshot = { reading: null, updatedAt: Date.now(), error: null }
       orca.panels.post('quota.updated', toPureJson(quotaSnapshot))
       void updateStatusBar(false)
+      scheduleWakeupCheck()
     }
     if (res.status) {
       res.status = enrichAccountStatus(res.status)
       orca.panels.post('accounts.updated', toPureJson(res.status))
     }
     return toPureJson(res)
+  })
+
+  const hWakeupStatus = orca.panels.handle('quota.agy.wakeupStatus', async (): Promise<AgyWakeupState> => {
+    return toPureJson({
+      ...wakeupState,
+      model: config.autoWakeupModel,
+    })
+  })
+
+  const hWakeupConfig = orca.panels.handle('quota.agy.wakeupConfig', async (input): Promise<AgyWakeupState> => {
+    wakeupState.enabled = Boolean(input?.enabled)
+    wakeupState.model = config.autoWakeupModel
+    await persistWakeupState()
+    scheduleWakeupCheck()
+    const clean = emitWakeupState()
+    orca.log(`quota.agy.wakeupConfig enabled=${wakeupState.enabled} model=${config.autoWakeupModel} next=${wakeupState.nextScheduledAt}`)
+    return clean
+  })
+
+  const hWakeupRun = orca.panels.handle('quota.agy.wakeup', async (input): Promise<AgyWakeupResult> => {
+    const targetEmail = input?.email?.trim().toLowerCase() || ''
+    const stopProcesses = Boolean(input?.stopProcesses)
+    const force = Boolean(input?.force)
+    const currentEmail = activeAccountEmail || readTokenIdentityFromLogs(0)?.email || ''
+
+    // Non-active account: one-click "Switch & Wake"
+    if (targetEmail && targetEmail !== currentEmail) {
+      const prevEmail = currentEmail || null
+      const prevQuota = quotaSnapshot.reading
+        ? { reading: quotaSnapshot.reading, updatedAt: quotaSnapshot.updatedAt || Date.now() }
+        : null
+      if (prevEmail && prevQuota) {
+        recordAccountQuota(prevEmail, prevQuota.reading, prevQuota.updatedAt)
+      }
+
+      const sw = await switchAgyAccount({
+        email: targetEmail,
+        stopProcesses,
+        agyPath: config.agyPath,
+      })
+      if (sw.backedUp && prevQuota) {
+        recordAccountQuota(sw.backedUp, prevQuota.reading, prevQuota.updatedAt)
+      }
+      if (sw.quota) {
+        quotaSnapshot = sw.quota
+        if (sw.quota.reading) {
+          recordAccountQuota(sw.switchedTo || targetEmail, sw.quota.reading, sw.quota.updatedAt || Date.now())
+          try {
+            await orca.storage.set(QUOTA_CACHE_KEY, toPureJson(quotaSnapshot) as unknown as Record<string, never>)
+          } catch {
+            // ignore
+          }
+        }
+        orca.panels.post('quota.updated', toPureJson(quotaSnapshot))
+        void updateStatusBar(false)
+      }
+      if (sw.status) {
+        sw.status = enrichAccountStatus(sw.status)
+        orca.panels.post('accounts.updated', toPureJson(sw.status))
+      }
+
+      if (sw.needsStopProcesses || !sw.ok) {
+        return toPureJson({
+          ok: sw.ok,
+          woke: false,
+          email: targetEmail,
+          needsStopProcesses: sw.needsStopProcesses,
+          runningProcesses: sw.runningProcesses,
+          quota: sw.quota,
+          status: sw.status,
+          wakeup: toPureJson({ ...wakeupState, model: config.autoWakeupModel }),
+          message: sw.message,
+        })
+      }
+
+      const landed = sw.switchedTo || targetEmail
+      const check = needsWeeklyWakeup(quotaSnapshot.reading)
+      if (!force && !check.needed) {
+        scheduleWakeupCheck()
+        return toPureJson({
+          ok: true,
+          woke: false,
+          skipped: true,
+          email: landed,
+          quota: toPureJson(quotaSnapshot),
+          status: sw.status,
+          wakeup: toPureJson({ ...wakeupState, model: config.autoWakeupModel }),
+          message: `已切换至 ${landed}，其 7d 周期已在计时中（无需重复唤醒）`,
+        })
+      }
+
+      return toPureJson(await performActiveWakeup('manual', landed))
+    }
+
+    return toPureJson(await performActiveWakeup('manual', targetEmail || currentEmail || null))
   })
 
   // Command palette & StatusBar click command
@@ -534,18 +942,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   activeDisposables = [
     settingsSub,
     hQuery,
+    hHeatmap,
     hRefresh,
     hExport,
     hConfig,
+    hSetTheme,
     hQuota,
     hAcctStatus,
     hAcctSave,
     hAcctSwitch,
     hAcctRemove,
     hAcctPrepare,
+    hWakeupStatus,
+    hWakeupConfig,
+    hWakeupRun,
     cmdRefresh,
   ]
   resetPollTimer()
+  scheduleWakeupCheck()
 
   // Warm the index right after activation completes; immediately paint cached quota on status bar
   initTimer = setTimeout(() => {
@@ -577,6 +991,10 @@ export async function deactivate(): Promise<void> {
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
+  }
+  if (wakeupTimer) {
+    clearTimeout(wakeupTimer)
+    wakeupTimer = null
   }
   for (const d of activeDisposables) {
     try {

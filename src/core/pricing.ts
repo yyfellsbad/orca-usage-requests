@@ -251,6 +251,7 @@ export function priceCall(call: ParsedCall): UsageRecord {
     agentName: call.agentName,
     provider: call.provider,
     providerName: call.providerName,
+    account: call.account,
     req: call.req,
     model: call.model,
     served: call.served,

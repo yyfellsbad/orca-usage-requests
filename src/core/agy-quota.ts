@@ -1,3 +1,6 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { spawn } from 'node:child_process'
 import type {
   AgyProfileQuotaBucket,
@@ -9,7 +12,70 @@ import type {
 
 const USAGE_ARGS = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s']
 const RUN_TIMEOUT_MS = 30_000
+const WAKEUP_TIMEOUT_MS = 45_000
+const RETRY_DELAY_MS = 1500
 const MAX_OUTPUT_BYTES = 512 * 1024
+export const DEFAULT_WAKEUP_MODEL = 'gemini-4-hydrogen-low'
+
+const TRANSIENT_NET_ERROR_RE =
+  /\b(?:eof|unexpected eof|econnreset|connection reset|broken pipe|tls handshake|i\/o timeout|context deadline exceeded|temporarily unavailable|connection refused|proxyconnect)\b/i
+
+const UNKNOWN_MODEL_ERROR_RE = /\b(?:unknown model|invalid model|model .* not found|unsupported model)\b/i
+
+export function isTransientAgyNetworkError(error: string): boolean {
+  return Boolean(error && TRANSIENT_NET_ERROR_RE.test(error))
+}
+
+function isThirdPartyGroupName(name: string, bucketId?: string): boolean {
+  if (/claude|gpt|3p/i.test(name)) return true
+  if (bucketId && bucketId.startsWith('3p-')) return true
+  return false
+}
+
+export function findGeminiWeeklyBucket(reading: AgyQuotaReading | null): AgyQuotaBucket | null {
+  if (!reading || !reading.groups.length) return null
+  for (const g of reading.groups) {
+    if (isThirdPartyGroupName(g.name)) continue
+    const weekly = g.buckets.find((b) => b.window === 'weekly' || b.id === 'gemini-weekly')
+    if (weekly) return weekly
+  }
+  return null
+}
+
+export interface WeeklyWakeupCheck {
+  needed: boolean
+  reason: 'unstarted' | 'expired' | null
+  resetsAt: number | null
+}
+
+/**
+ * Checks whether the Gemini 7-day quota bucket is either reset & idle (100% with no active reset timer)
+ * or past its recorded reset timestamp and waiting to start the next 7-day cycle.
+ */
+export function needsWeeklyWakeup(reading: AgyQuotaReading | null, now = Date.now()): WeeklyWakeupCheck {
+  const b = findGeminiWeeklyBucket(reading)
+  if (!b) return { needed: false, reason: null, resetsAt: null }
+  if (b.resetsAt === null && b.remainingPercent >= 100) {
+    return { needed: true, reason: 'unstarted', resetsAt: null }
+  }
+  if (b.resetsAt !== null && b.resetsAt <= now) {
+    return { needed: true, reason: 'expired', resetsAt: b.resetsAt }
+  }
+  return { needed: false, reason: null, resetsAt: b.resetsAt }
+}
+
+/**
+ * Checks whether a saved (non-active) account's cached Gemini 7d quota has reset or is unstarted.
+ */
+export function profileNeedsWeeklyWakeup(cache: AgyProfileQuotaCache | undefined, now = Date.now()): boolean {
+  if (!cache || !cache.buckets.length) return false
+  const weekly = cache.buckets.find(
+    (b) => !isThirdPartyGroupName(b.group, b.id) && (b.window === 'weekly' || b.id === 'gemini-weekly'),
+  )
+  if (!weekly) return false
+  if (weekly.resetsAt === null && weekly.remainingPercent >= 100) return true
+  return weekly.resetsAt !== null && weekly.resetsAt <= now
+}
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -187,10 +253,7 @@ export function statusBarQuotaTone(reading: AgyQuotaReading | null): 'neutral' |
 
 export type AgyQuotaQueryResult = { ok: true; reading: AgyQuotaReading } | { ok: false; error: string }
 
-/**
- * Runs the official compliant `agy -p /usage --output-format json --print-timeout 20s` command.
- */
-export function fetchAgyQuota(agyPath = 'agy'): Promise<AgyQuotaQueryResult> {
+function runAgyQuotaOnce(agyPath: string): Promise<AgyQuotaQueryResult> {
   return new Promise((resolve) => {
     let child
     try {
@@ -260,4 +323,167 @@ export function fetchAgyQuota(agyPath = 'agy'): Promise<AgyQuotaQueryResult> {
       })
     })
   })
+}
+
+/**
+ * Runs the official compliant `agy -p /usage --output-format json --print-timeout 20s` command.
+ * Automatically retries once after a brief delay on transient proxy/network errors (e.g. EOF).
+ */
+export async function fetchAgyQuota(agyPath = 'agy'): Promise<AgyQuotaQueryResult> {
+  const first = await runAgyQuotaOnce(agyPath)
+  if (first.ok || !isTransientAgyNetworkError(first.error)) {
+    return first
+  }
+  await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
+  return runAgyQuotaOnce(agyPath)
+}
+
+export interface AgyWakeupExecResult {
+  ok: boolean
+  modelUsed: string
+  error?: string
+}
+
+function getEmptyWakeupCwd(): string {
+  const dir = path.join(os.tmpdir(), 'orca-usage-wakeup-cwd')
+  try {
+    fs.mkdirSync(dir, { recursive: true })
+  } catch {
+    // Fallback to tmpdir itself
+    return os.tmpdir()
+  }
+  return dir
+}
+
+function parseAgyWakeupStdout(stdout: string): { ok: boolean; error?: string } {
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('{')) continue
+    try {
+      const obj = JSON.parse(trimmed)
+      if (!isRecord(obj)) continue
+      const st = readStr(obj.status)
+      if (st === 'SUCCESS') return { ok: true }
+      if (st === 'ERROR') {
+        return { ok: false, error: readStr(obj.error) || readStr(obj.response) || 'Antigravity CLI returned an error' }
+      }
+    } catch {
+      // Ignore non-JSON lines
+    }
+  }
+  return { ok: false }
+}
+
+function runAgyWakeupOnce(agyPath: string, model: string): Promise<AgyWakeupExecResult> {
+  return new Promise((resolve) => {
+    const args = ['-p', 'Reply OK']
+    const trimmedModel = model.trim()
+    if (trimmedModel) {
+      args.push('--model', trimmedModel)
+      if (!/-(?:low|medium|high|xhigh|max)$/i.test(trimmedModel)) {
+        args.push('--effort', 'low')
+      }
+    } else {
+      args.push('--effort', 'low')
+    }
+    args.push('--disable-slash-commands', '--output-format', 'json', '--print-timeout', '30s')
+
+    let child
+    try {
+      child = spawn(agyPath || 'agy', args, {
+        cwd: getEmptyWakeupCwd(),
+        env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch (err) {
+      resolve({
+        ok: false,
+        modelUsed: model || 'default',
+        error: `无法启动 agy: ${err instanceof Error ? err.message : String(err)}`,
+      })
+      return
+    }
+
+    let settled = false
+    let stdout = ''
+    let stderr = ''
+    let bytes = 0
+
+    const finish = (res: AgyWakeupExecResult) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(res)
+    }
+
+    const timer = setTimeout(() => {
+      try {
+        child.kill()
+      } catch {
+        // ignore
+      }
+      finish({ ok: false, modelUsed: model || 'default', error: '7d 唤醒请求超时 (45s)' })
+    }, WAKEUP_TIMEOUT_MS)
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      bytes += chunk.length
+      if (bytes <= MAX_OUTPUT_BYTES) stdout += chunk.toString('utf8')
+    })
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < 4096) stderr += chunk.toString('utf8')
+    })
+
+    child.on('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') {
+        finish({ ok: false, modelUsed: model || 'default', error: `未找到命令 "${agyPath || 'agy'}"` })
+      } else {
+        finish({ ok: false, modelUsed: model || 'default', error: `启动 agy 失败: ${err.message}` })
+      }
+    })
+
+    child.on('close', (code) => {
+      const parsed = parseAgyWakeupStdout(stdout)
+      if (parsed.ok) {
+        finish({ ok: true, modelUsed: model || 'default' })
+        return
+      }
+      if (parsed.error) {
+        finish({ ok: false, modelUsed: model || 'default', error: parsed.error })
+        return
+      }
+      if (code === 0) {
+        finish({ ok: true, modelUsed: model || 'default' })
+        return
+      }
+      const tail = stderr.trim().split(/\r?\n/).pop() || ''
+      finish({
+        ok: false,
+        modelUsed: model || 'default',
+        error: tail || `agy 唤醒退出码 ${code ?? 'unknown'}`,
+      })
+    })
+  })
+}
+
+/**
+ * Sends a single minimal prompt via the official `agy` CLI in an empty temp directory
+ * using the lightest Gemini model (`--effort none --disable-slash-commands`) to start the next 7d cycle.
+ */
+export async function wakeAgyWeeklyCycle(
+  agyPath = 'agy',
+  model = DEFAULT_WAKEUP_MODEL,
+): Promise<AgyWakeupExecResult> {
+  const targetModel = (model || DEFAULT_WAKEUP_MODEL).trim()
+  let res = await runAgyWakeupOnce(agyPath, targetModel)
+  if (!res.ok && res.error && isTransientAgyNetworkError(res.error)) {
+    await new Promise((r) => setTimeout(r, RETRY_DELAY_MS))
+    res = await runAgyWakeupOnce(agyPath, targetModel)
+  }
+  if (!res.ok && targetModel && res.error && UNKNOWN_MODEL_ERROR_RE.test(res.error)) {
+    // Graceful fallback if the configured model ID is ever renamed/retired
+    res = await runAgyWakeupOnce(agyPath, '')
+  }
+  return res
 }

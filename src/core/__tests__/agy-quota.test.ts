@@ -1,7 +1,10 @@
 import { assert, describe, test } from 'orca/testing'
 import {
+  isTransientAgyNetworkError,
+  needsWeeklyWakeup,
   parseAgyErrorStdout,
   parseAgyUsageStdout,
+  profileNeedsWeeklyWakeup,
   statusBarQuotaText,
   statusBarQuotaTone,
   summarizeAgyQuota,
@@ -131,5 +134,95 @@ describe('Antigravity CLI quota parser', () => {
   test('extracts ERROR envelope message cleanly', () => {
     const err = parseAgyErrorStdout(JSON.stringify({ status: 'ERROR', error: 'Not logged in' }))
     assert.equal(err, 'Not logged in')
+  })
+
+  test('detects transient proxy/network errors eligible for automatic retry', () => {
+    assert.equal(
+      isTransientAgyNetworkError(
+        'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF',
+      ),
+      true,
+    )
+    assert.equal(isTransientAgyNetworkError('read tcp: connection reset by peer'), true)
+    assert.equal(isTransientAgyNetworkError('net/http: TLS handshake timeout'), true)
+    assert.equal(isTransientAgyNetworkError('You are not logged into Antigravity'), false)
+  })
+
+  test('needsWeeklyWakeup and profileNeedsWeeklyWakeup detect unstarted or expired Gemini 7d cycles only', () => {
+    const now = Date.parse('2026-12-13T16:00:00Z')
+
+    // 1. Active Gemini 7d with future reset_time -> not needed (even though 3p is 100% unstarted)
+    const activeReading = parseAgyUsageStdout(
+      JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [
+                  { id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.45, reset_time: '2026-12-14T15:35:00Z' },
+                ],
+              },
+              {
+                name: 'Claude and GPT models',
+                buckets: [{ id: '3p-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 1 }],
+              },
+            ],
+          },
+        },
+      }),
+    )
+    const activeCheck = needsWeeklyWakeup(activeReading, now)
+    assert.equal(activeCheck.needed, false)
+    assert.equal(activeCheck.resetsAt, Date.parse('2026-12-14T15:35:00Z'))
+    assert.equal(profileNeedsWeeklyWakeup(toProfileQuotaCache(activeReading!, now), now), false)
+
+    // 2. Unstarted Gemini 7d (100% remaining, no reset_time) -> needed (unstarted)
+    const unstartedReading = parseAgyUsageStdout(
+      JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [{ id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 1 }],
+              },
+            ],
+          },
+        },
+      }),
+    )
+    const unstartedCheck = needsWeeklyWakeup(unstartedReading, now)
+    assert.equal(unstartedCheck.needed, true)
+    assert.equal(unstartedCheck.reason, 'unstarted')
+    assert.equal(profileNeedsWeeklyWakeup(toProfileQuotaCache(unstartedReading!, now), now), true)
+
+    // 3. Expired Gemini 7d (cached reset_time in the past) -> needed (expired)
+    const expiredReading = parseAgyUsageStdout(
+      JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [
+                  { id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.3, reset_time: '2026-12-13T15:35:00Z' },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    )
+    const expiredCheck = needsWeeklyWakeup(expiredReading, now)
+    assert.equal(expiredCheck.needed, true)
+    assert.equal(expiredCheck.reason, 'expired')
+    assert.equal(profileNeedsWeeklyWakeup(toProfileQuotaCache(expiredReading!, now), now), true)
   })
 })

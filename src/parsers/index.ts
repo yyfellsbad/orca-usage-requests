@@ -2,7 +2,13 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { agyConversationDbPath, readAgyFile } from './agy.ts'
+import {
+  agyConversationDbPath,
+  agyRootDirFromTranscript,
+  readAgyFile,
+  readAgyRootAuthTimeline,
+  type AgyAuthEvent,
+} from './agy.ts'
 import { readClaudeFile } from './claude.ts'
 import { readCodexFile } from './codex.ts'
 import { readDshFile } from './dsh.ts'
@@ -74,9 +80,31 @@ function walkFiles(
   }
 }
 
-function discoverAgyRoot(baseDir: string, out: DiscoveredFile[]): void {
+function agyAuthLogFingerprint(rootDir: string): string {
+  const logDir = path.join(rootDir, 'log')
+  const entries = safeReaddir(logDir)
+  let count = 0
+  let newest = 0
+  for (const e of entries) {
+    if (!e.isFile() || !e.name.endsWith('.log')) continue
+    count++
+    const st = safeStat(path.join(logDir, e.name))
+    if (st && st.mtimeMs > newest) newest = st.mtimeMs
+  }
+  return `${count}:${Math.round(newest)}`
+}
+
+function discoverAgyRoot(baseDir: string, out: DiscoveredFile[], seenRoots?: Set<string>): void {
+  const resolved = path.resolve(baseDir)
+  if (seenRoots) {
+    if (seenRoots.has(resolved)) return
+    seenRoots.add(resolved)
+  }
   const brainDir = path.join(baseDir, 'brain')
-  for (const entry of safeReaddir(brainDir)) {
+  const brainEntries = safeReaddir(brainDir)
+  if (!brainEntries.length) return
+  const authFp = agyAuthLogFingerprint(baseDir)
+  for (const entry of brainEntries) {
     if (!entry.isDirectory()) continue
     const logsDir = path.join(brainDir, entry.name, '.system_generated', 'logs')
     const fullPath = path.join(logsDir, 'transcript_full.jsonl')
@@ -89,7 +117,7 @@ function discoverAgyRoot(baseDir: string, out: DiscoveredFile[]): void {
     const dbPath = agyConversationDbPath(target)
     const dbSt = safeStat(dbPath)
     const walSt = safeStat(`${dbPath}-wal`)
-    const extraFingerprint = `${dbSt?.mtimeMs || 0}:${dbSt?.size || 0}:${walSt?.mtimeMs || 0}:${walSt?.size || 0}`
+    const extraFingerprint = `${dbSt?.mtimeMs || 0}:${dbSt?.size || 0}:${walSt?.mtimeMs || 0}:${walSt?.size || 0}:${authFp}`
 
     out.push({
       agent: 'agy',
@@ -98,6 +126,14 @@ function discoverAgyRoot(baseDir: string, out: DiscoveredFile[]): void {
       size: st.size,
       extraFingerprint,
     })
+  }
+}
+
+function discoverOrcaAgySessions(sessionsRoot: string, out: DiscoveredFile[], seenRoots?: Set<string>): void {
+  for (const d of safeReaddir(sessionsRoot)) {
+    if (d.isDirectory()) {
+      discoverAgyRoot(path.join(sessionsRoot, d.name), out, seenRoots)
+    }
   }
 }
 
@@ -137,7 +173,7 @@ function discoverDshRoot(dshDir: string, out: DiscoveredFile[]): void {
   }
 }
 
-function discoverForHome(home: string, out: DiscoveredFile[]): void {
+function discoverForHome(home: string, out: DiscoveredFile[], seenAgyRoots?: Set<string>): void {
   // 1. Claude Code
   walkFiles(
     path.join(home, '.claude', 'projects'),
@@ -156,13 +192,22 @@ function discoverForHome(home: string, out: DiscoveredFile[]): void {
     6,
   )
 
-  // 3. Antigravity CLI (+ T3 Code antigravity-acp)
-  discoverAgyRoot(path.join(home, '.gemini', 'antigravity-cli'), out)
+  // 3. Antigravity CLI / Desktop / Orca isolated agy-sessions / T3 Code antigravity-acp
+  for (const app of ['antigravity-cli', 'antigravity', 'antigravity-insiders']) {
+    discoverAgyRoot(path.join(home, '.gemini', app), out, seenAgyRoots)
+  }
+  for (const orcaSessionsDir of [
+    path.join(home, 'AppData', 'Roaming', 'orca', 'agy-sessions'),
+    path.join(home, 'Library', 'Application Support', 'orca', 'agy-sessions'),
+    path.join(home, '.config', 'orca', 'agy-sessions'),
+  ]) {
+    discoverOrcaAgySessions(orcaSessionsDir, out, seenAgyRoots)
+  }
   for (const sub of ['userdata', 'dev']) {
     const t3Base = path.join(home, '.t3', sub, 'providers', 'antigravity')
     for (const d of safeReaddir(t3Base)) {
       if (d.isDirectory()) {
-        discoverAgyRoot(path.join(t3Base, d.name, 'antigravity-acp'), out)
+        discoverAgyRoot(path.join(t3Base, d.name, 'antigravity-acp'), out, seenAgyRoots)
       }
     }
   }
@@ -248,14 +293,21 @@ function parseExtraDirs(raw?: string): { agent: string; dir: string }[] {
   return out
 }
 
-function readByAgent(file: DiscoveredFile): ParsedCall[] {
+function readByAgent(file: DiscoveredFile, agyTimelines: Map<string, AgyAuthEvent[]>): ParsedCall[] {
   switch (file.agent) {
     case 'claude':
       return readClaudeFile(file.path)
     case 'codex':
       return readCodexFile(file.path)
-    case 'agy':
-      return readAgyFile(file.path)
+    case 'agy': {
+      const rootDir = agyRootDirFromTranscript(file.path)
+      let tl = agyTimelines.get(rootDir)
+      if (!tl) {
+        tl = readAgyRootAuthTimeline(rootDir)
+        agyTimelines.set(rootDir, tl)
+      }
+      return readAgyFile(file.path, tl)
+    }
     case 'pi':
       return readPiFile(file.path, 'pi')
     case 'omp':
@@ -284,31 +336,40 @@ export class LocalLogScanner {
     const started = Date.now()
     const home = options.homeDir || os.homedir()
     const discovered: DiscoveredFile[] = []
+    const seenAgyRoots = new Set<string>()
 
-    discoverForHome(home, discovered)
+    discoverForHome(home, discovered, seenAgyRoots)
 
-    // Windows LocalAppData OpenCode path
-    if (!options.homeDir && process.env.LOCALAPPDATA) {
-      walkFiles(
-        path.join(process.env.LOCALAPPDATA, 'opencode', 'storage', 'message'),
-        'opencode',
-        (name) => name.endsWith('.json'),
-        discovered,
-        5,
-      )
+    // Custom OS app-data env overrides (Windows APPDATA / LOCALAPPDATA, Linux XDG_CONFIG_HOME)
+    if (!options.homeDir) {
+      if (process.env.APPDATA) {
+        discoverOrcaAgySessions(path.join(process.env.APPDATA, 'orca', 'agy-sessions'), discovered, seenAgyRoots)
+      }
+      if (process.env.XDG_CONFIG_HOME) {
+        discoverOrcaAgySessions(path.join(process.env.XDG_CONFIG_HOME, 'orca', 'agy-sessions'), discovered, seenAgyRoots)
+      }
+      if (process.env.LOCALAPPDATA) {
+        walkFiles(
+          path.join(process.env.LOCALAPPDATA, 'opencode', 'storage', 'message'),
+          'opencode',
+          (name) => name.endsWith('.json'),
+          discovered,
+          5,
+        )
+      }
     }
 
     // Optional WSL homes on Windows
     if (options.scanWsl !== false && !options.homeDir && process.platform === 'win32') {
       for (const wslHome of discoverWslHomes()) {
-        discoverForHome(wslHome, discovered)
+        discoverForHome(wslHome, discovered, seenAgyRoots)
       }
     }
 
     // Optional user-configured extra directories
     for (const extra of parseExtraDirs(options.extraLogDirs)) {
       if (extra.agent === 'agy') {
-        discoverAgyRoot(extra.dir, discovered)
+        discoverAgyRoot(extra.dir, discovered, seenAgyRoots)
       } else if (extra.agent === 'opencode') {
         walkFiles(extra.dir, 'opencode', (name) => name.endsWith('.json'), discovered, 5)
       } else {
@@ -327,6 +388,7 @@ export class LocalLogScanner {
     let filesCached = 0
     const dedup = new Map<string, ParsedCall>()
     const agentsSet = new Set<string>()
+    const agyTimelines = new Map<string, AgyAuthEvent[]>()
 
     for (const file of discovered) {
       activePaths.add(file.path)
@@ -338,7 +400,7 @@ export class LocalLogScanner {
         fileCalls = prev.calls
         filesCached++
       } else {
-        fileCalls = readByAgent(file)
+        fileCalls = readByAgent(file, agyTimelines)
         this.cache.set(file.path, {
           mtimeMs: file.mtimeMs,
           size: file.size,
