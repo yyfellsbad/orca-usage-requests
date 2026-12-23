@@ -44,6 +44,23 @@
   --heat-tokens: #10b981;
   --heat-calls: #8b5cf6;
   --heat-cost: #0ea5e9;
+  /* Cycles dual-track chart tokens (light theme defaults, WCAG AA contrast) */
+  --cy-series-1: color-mix(in srgb, var(--chart-1) 88%, var(--ink-primary));
+  --cy-series-2: color-mix(in srgb, var(--chart-2) 86%, var(--ink-primary));
+  --cy-series-3: color-mix(in srgb, var(--chart-3) 84%, var(--ink-primary));
+  --cy-series-4: color-mix(in srgb, var(--chart-4) 86%, var(--ink-primary));
+  --cy-series-5: color-mix(in srgb, var(--chart-5) 86%, var(--ink-primary));
+  --cy-series-6: color-mix(in srgb, var(--chart-6) 86%, var(--ink-primary));
+  --cy-grid: color-mix(in srgb, var(--ink-primary) 7%, transparent);
+  --cy-axis-base: color-mix(in srgb, var(--ink-primary) 15%, transparent);
+  --cy-sep: color-mix(in srgb, var(--ink-primary) 9%, transparent);
+  --cy-crosshair: color-mix(in srgb, var(--ink-primary) 26%, transparent);
+  --cy-pct-ceil: color-mix(in srgb, var(--ink-primary) 24%, transparent);
+  --cy-dash-opacity: 0.44;
+  --cy-band-opacity: 0.12;
+  --cy-tip-bg: var(--surface-bg);
+  --cy-tip-fg: var(--ink-primary);
+  --cy-tip-shadow: 0 8px 24px color-mix(in srgb, var(--ink-primary) 12%, transparent);
 }
 
 html.light {
@@ -85,6 +102,23 @@ html.dark {
   --heat-tokens: #34d399;
   --heat-calls: #a78bfa;
   --heat-cost: #38bdf8;
+  /* Cycles dual-track chart tokens (dark theme) */
+  --cy-series-1: var(--chart-1);
+  --cy-series-2: var(--chart-2);
+  --cy-series-3: var(--chart-3);
+  --cy-series-4: var(--chart-4);
+  --cy-series-5: var(--chart-5);
+  --cy-series-6: var(--chart-6);
+  --cy-grid: color-mix(in srgb, var(--ink-primary) 7%, transparent);
+  --cy-axis-base: color-mix(in srgb, var(--ink-primary) 15%, transparent);
+  --cy-sep: color-mix(in srgb, var(--ink-primary) 10%, transparent);
+  --cy-crosshair: color-mix(in srgb, var(--ink-primary) 34%, transparent);
+  --cy-pct-ceil: color-mix(in srgb, var(--ink-primary) 28%, transparent);
+  --cy-dash-opacity: 0.4;
+  --cy-band-opacity: 0.16;
+  --cy-tip-bg: color-mix(in srgb, var(--ink-primary) 6%, var(--canvas-bg));
+  --cy-tip-fg: var(--ink-primary);
+  --cy-tip-shadow: 0 10px 28px color-mix(in srgb, var(--canvas-bg) 82%, transparent);
 }
 
 /* --- Curated Theme Accents (Sakura Pink, Ocean Cyan, Aurora Violet, Amber Sunset, Matcha Forest) --- */
@@ -117,6 +151,8 @@ html[data-accent='sakura'] {
   --heat-tokens: #ec4899;
   --heat-calls: #c084fc;
   --heat-cost: #fb7185;
+  --cy-series-1: color-mix(in srgb, var(--chart-1) 88%, var(--ink-primary));
+  --cy-series-2: color-mix(in srgb, var(--chart-3) 86%, var(--ink-primary));
 }
 
 html.dark[data-accent='sakura'] {
@@ -148,6 +184,8 @@ html.dark[data-accent='sakura'] {
   --heat-tokens: #f472b6;
   --heat-calls: #e879f9;
   --heat-cost: #fb7185;
+  --cy-series-1: var(--chart-1);
+  --cy-series-2: var(--chart-3);
 }
 
 html[data-accent='ocean'] {
@@ -179,11 +217,15 @@ html[data-accent='ocean'] {
   --heat-tokens: #38bdf8;
   --heat-calls: #818cf8;
   --heat-cost: #2dd4bf;
+  --cy-series-1: color-mix(in srgb, var(--chart-1) 84%, var(--ink-primary));
+  --cy-series-2: color-mix(in srgb, var(--chart-4) 86%, var(--ink-primary));
 }
 
 html.dark[data-accent='ocean'] {
   --ok: #38bdf8;
   --cost-color: #67e8f9;
+  --cy-series-1: var(--chart-1);
+  --cy-series-2: var(--chart-4);
 }
 
 html[data-accent='violet'] {
@@ -215,11 +257,15 @@ html[data-accent='violet'] {
   --heat-tokens: #a78bfa;
   --heat-calls: #e879f9;
   --heat-cost: #818cf8;
+  --cy-series-1: color-mix(in srgb, var(--chart-1) 86%, var(--ink-primary));
+  --cy-series-2: color-mix(in srgb, var(--chart-5) 86%, var(--ink-primary));
 }
 
 html.dark[data-accent='violet'] {
   --ok: #c084fc;
   --cost-color: #e879f9;
+  --cy-series-1: var(--chart-1);
+  --cy-series-2: var(--chart-5);
 }
 
 html[data-accent='amber'] {
@@ -251,11 +297,15 @@ html[data-accent='amber'] {
   --heat-tokens: #fbbf24;
   --heat-calls: #fb923c;
   --heat-cost: #fb7185;
+  --cy-series-1: color-mix(in srgb, var(--chart-3) 82%, var(--ink-primary));
+  --cy-series-2: color-mix(in srgb, var(--chart-6) 86%, var(--ink-primary));
 }
 
 html.dark[data-accent='amber'] {
   --ok: #fbbf24;
   --cost-color: #fdba74;
+  --cy-series-1: var(--chart-1);
+  --cy-series-2: var(--chart-6);
 }
 
 html[data-accent='matcha'] {
@@ -287,11 +337,1225 @@ html[data-accent='matcha'] {
   --heat-tokens: #86efac;
   --heat-calls: #2dd4bf;
   --heat-cost: #a3e635;
+  --cy-series-1: color-mix(in srgb, var(--chart-2) 82%, var(--ink-primary));
+  --cy-series-2: color-mix(in srgb, var(--chart-3) 82%, var(--ink-primary));
 }
 
 html.dark[data-accent='matcha'] {
   --ok: #86efac;
   --cost-color: #5eead4;
+  --cy-series-1: var(--chart-1);
+  --cy-series-2: var(--chart-3);
+}
+
+/* --- Rick & Morty (C-137 Portal) Theme --- */
+html[data-accent='rickmorty'] {
+  --canvas-bg: #f2f7f4;
+  --surface-bg: #ffffff;
+  --surface-border: #d4e5db;
+  --seg-track: #e8f1ec;
+  --ok: #2b9348;
+  --ok-soft: color-mix(in srgb, #2b9348 13%, transparent);
+  --warn: #ca8a04;
+  --accent-main: #2b9348;
+  --accent-sub: #0b87a1;
+  --accent-surface: color-mix(in srgb, #84e84c 8%, transparent);
+  --cost-color: #0b87a1;
+  --chart-1: #2b9348;
+  --chart-2: #0ea5c6;
+  --chart-3: #d4a017;
+  --chart-4: #65a30d;
+  --chart-5: #0891b2;
+  --chart-6: #16a34a;
+  --kpi-c-tokens: #2b9348;
+  --kpi-c-cost: #0b87a1;
+  --kpi-c-req: #65a30d;
+  --kpi-c-cache: #2b9348;
+  --kpi-c-speed: #ca8a04;
+  --meter-from: #2b9348;
+  --meter-to: #84e84c;
+  --ring-outer-from: #a3f75e;
+  --ring-outer-to: #2b9348;
+  --ring-outer-solid: #2b9348;
+  --ring-inner-from: #67e8f9;
+  --ring-inner-to: #0b87a1;
+  --ring-inner-solid: #0b87a1;
+  --heat-tokens: #2b9348;
+  --heat-calls: #0b87a1;
+  --heat-cost: #ca8a04;
+  --cy-series-1: color-mix(in srgb, #2b9348 92%, var(--ink-primary));
+  --cy-series-2: color-mix(in srgb, #0b87a1 92%, var(--ink-primary));
+  --rm-title-top: #7be8f7;
+  --rm-title-bot: #32bfd8;
+  --rm-banner-bg: linear-gradient(108deg, #ffffff 0%, #eef9f2 54%, #dcf4e3 100%);
+  --rm-banner-border: #bde3cb;
+  --rm-sub-fg: rgba(15, 23, 42, 0.56);
+  --rm-dim-fg: #1f7a39;
+  --rm-dim-bg: rgba(43, 147, 72, 0.11);
+  --rm-dim-border: rgba(43, 147, 72, 0.3);
+  --rm-logo-shadow: drop-shadow(0 1px 1.5px rgba(15, 23, 42, 0.22));
+  --rm-duo-shadow: drop-shadow(0 2px 6px rgba(43, 147, 72, 0.24));
+  --rm-duo-glow: radial-gradient(circle, rgba(132, 232, 76, 0.26) 0%, rgba(132, 232, 76, 0.08) 54%, transparent 74%);
+  --rm-stars-opacity: 0.35;
+  --rm-star-dot: rgba(43, 147, 72, 0.35);
+  --rm-star-dot-2: rgba(11, 135, 161, 0.28);
+  --rm-ship-opacity: 0.17;
+  --rm-ship-filter: saturate(0.86) contrast(1.04);
+}
+
+html.dark[data-accent='rickmorty'] {
+  --canvas-bg: #0b1020;
+  --surface-bg: #11182c;
+  --surface-border: color-mix(in srgb, #84e84c 17%, #1f2b44);
+  --surface-shadow: 0 2px 6px rgba(3, 7, 18, 0.4);
+  --seg-track: rgba(148, 163, 184, 0.08);
+  --seg-active-bg: #1a2540;
+  --seg-active-shadow: 0 1px 2px rgba(3, 7, 18, 0.5);
+  --ok: #84e84c;
+  --ok-soft: color-mix(in srgb, #84e84c 14%, transparent);
+  --warn: #f7e463;
+  --accent-main: #84e84c;
+  --accent-sub: #4ecde6;
+  --accent-surface: color-mix(in srgb, #84e84c 9%, transparent);
+  --cost-color: #4ecde6;
+  --chart-1: #84e84c;
+  --chart-2: #4ecde6;
+  --chart-3: #f7e463;
+  --chart-4: #4ade80;
+  --chart-5: #38bdf8;
+  --chart-6: #a3e635;
+  --kpi-c-tokens: #84e84c;
+  --kpi-c-cost: #4ecde6;
+  --kpi-c-req: #a3e635;
+  --kpi-c-cache: #84e84c;
+  --kpi-c-speed: #f7e463;
+  --meter-from: #4ade80;
+  --meter-to: #bef264;
+  --ring-outer-from: #c7ff6b;
+  --ring-outer-to: #4ade80;
+  --ring-outer-solid: #84e84c;
+  --ring-inner-from: #7be8f7;
+  --ring-inner-to: #22b8cf;
+  --ring-inner-solid: #4ecde6;
+  --heat-tokens: #7ae645;
+  --heat-calls: #4ecde6;
+  --heat-cost: #f7e463;
+  --cy-series-1: #84e84c;
+  --cy-series-2: #4ecde6;
+  --rm-title-top: #82ecfa;
+  --rm-title-bot: #37c3dc;
+  --rm-banner-bg: linear-gradient(108deg, #0b1124 0%, #121d38 58%, #0f2625 100%);
+  --rm-banner-border: color-mix(in srgb, #84e84c 26%, #1f2b44);
+  --rm-sub-fg: rgba(203, 213, 225, 0.66);
+  --rm-dim-fg: #84e84c;
+  --rm-dim-bg: rgba(132, 232, 76, 0.14);
+  --rm-dim-border: rgba(132, 232, 76, 0.34);
+  --rm-logo-shadow: drop-shadow(0 0 6px rgba(132, 232, 76, 0.32));
+  --rm-duo-shadow: drop-shadow(0 0 8px rgba(132, 232, 76, 0.32));
+  --rm-duo-glow: radial-gradient(circle, rgba(132, 232, 76, 0.28) 0%, rgba(132, 232, 76, 0.08) 52%, transparent 74%);
+  --rm-stars-opacity: 0.7;
+  --rm-star-dot: rgba(248, 250, 252, 0.72);
+  --rm-star-dot-2: rgba(186, 230, 253, 0.52);
+  --rm-ship-opacity: 0.25;
+  --rm-ship-filter: brightness(0.95) saturate(1.1) drop-shadow(0 0 10px rgba(132, 232, 76, 0.25));
+}
+
+html.dark[data-accent='rickmorty'] body {
+  background-image:
+    radial-gradient(circle at 88% 0%, rgba(132, 232, 76, 0.065) 0%, transparent 42%),
+    radial-gradient(circle at 8% 12%, rgba(78, 205, 230, 0.05) 0%, transparent 38%);
+  background-attachment: fixed;
+}
+
+/* Compact Rick & Morty C-137 Header Strip (Official Cutout Assets) */
+.rm-banner {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 68px;
+  padding: 0 10px 0 13px;
+  border-radius: 12px;
+  background: var(--rm-banner-bg);
+  border: 1px solid var(--rm-banner-border);
+  box-shadow: var(--surface-shadow);
+  overflow: hidden;
+  user-select: none;
+}
+
+.rm-stars {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: var(--rm-stars-opacity, 0.7);
+  background-image:
+    radial-gradient(1.1px 1.1px at 8% 22%, var(--rm-star-dot), transparent),
+    radial-gradient(1px 1px at 22% 76%, var(--rm-star-dot-2), transparent),
+    radial-gradient(1.2px 1.2px at 41% 18%, var(--rm-star-dot), transparent),
+    radial-gradient(0.9px 0.9px at 54% 68%, var(--rm-star-dot-2), transparent),
+    radial-gradient(1.1px 1.1px at 66% 24%, var(--rm-star-dot), transparent),
+    radial-gradient(1px 1px at 94% 20%, var(--rm-star-dot), transparent);
+}
+
+.rm-brand {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.rm-logo-img {
+  height: 36px;
+  width: auto;
+  max-width: 170px;
+  object-fit: contain;
+  object-position: left center;
+  display: block;
+  filter: var(--rm-logo-shadow);
+}
+
+.rm-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-left: 2px;
+}
+
+.rm-dim-pill {
+  font-family: 'Get Schwifty', ui-monospace, monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 0.5px 6px;
+  border-radius: 999px;
+  color: var(--rm-dim-fg);
+  background: var(--rm-dim-bg);
+  border: 1px solid var(--rm-dim-border);
+}
+
+.rm-sub-txt {
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--rm-sub-fg);
+  white-space: nowrap;
+}
+
+.rm-duo-wrap {
+  position: relative;
+  z-index: 1;
+  height: 68px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  flex: none;
+  margin-right: -2px;
+}
+
+.rm-duo-wrap::before {
+  content: '';
+  position: absolute;
+  right: 2px;
+  bottom: -6px;
+  width: 96px;
+  height: 76px;
+  border-radius: 50%;
+  background: var(--rm-duo-glow);
+  pointer-events: none;
+}
+
+.rm-duo-img {
+  position: relative;
+  height: 66px;
+  width: auto;
+  display: block;
+  object-fit: contain;
+  object-position: bottom right;
+  filter: var(--rm-duo-shadow);
+}
+
+/* Iconic Rick & Morty Poster-Style Section Headings (Cyan core + Dark ink + Portal-Green glow) */
+html[data-accent='rickmorty'] .collapse-btn > span,
+html[data-accent='rickmorty'] .quota-gname {
+  font-family: 'Get Schwifty', 'YouYuan', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  font-style: italic;
+  color: #0b8ba8;
+  text-shadow:
+    -0.5px -0.5px 0 rgba(15, 23, 42, 0.35),
+    0.6px 0.6px 0 rgba(15, 23, 42, 0.35),
+    0 0 4px rgba(132, 232, 76, 0.55);
+}
+
+html[data-accent='rickmorty'] .quota-gname {
+  font-size: 13.5px;
+  font-style: normal;
+  letter-spacing: 0.04em;
+}
+
+html.dark[data-accent='rickmorty'] .collapse-btn > span {
+  font-size: 13px;
+  color: #5ee3f5;
+  text-shadow:
+    -0.8px -0.8px 0 #09111f,
+    0.8px -0.8px 0 #09111f,
+    -0.8px 0.8px 0 #09111f,
+    0.8px 0.8px 0 #09111f,
+    0 0 5px rgba(132, 232, 76, 0.75),
+    0 0 10px rgba(132, 232, 76, 0.36);
+}
+
+html.dark[data-accent='rickmorty'] .quota-gname {
+  font-size: 13.5px;
+  font-style: normal;
+  letter-spacing: 0.04em;
+  color: #6ce8f7;
+  text-shadow:
+    -0.8px -0.8px 0 #09111f,
+    0.8px -0.8px 0 #09111f,
+    -0.8px 0.8px 0 #09111f,
+    0.8px 0.8px 0 #09111f,
+    0 0 6px rgba(132, 232, 76, 0.78),
+    0 0 12px rgba(132, 232, 76, 0.34);
+}
+
+/* Liquid Neon-Green Portal Vortex Concentric Quota Ring */
+.qring-portal-core {
+  display: none;
+}
+
+html[data-accent='rickmorty'] .qring-wrap {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  overflow: visible;
+}
+
+html[data-accent='rickmorty'] .qring-wrap::before {
+  content: '';
+  position: absolute;
+  inset: -8px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    rgba(132, 232, 76, 0.32) 0%,
+    rgba(132, 232, 76, 0.14) 52%,
+    transparent 76%
+  );
+  pointer-events: none;
+}
+
+html[data-accent='rickmorty'] .qring-portal-core {
+  display: block;
+  position: absolute;
+  inset: -4px;
+  background-image: var(--rm-portal-img);
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: center;
+  opacity: 0.78;
+  filter: saturate(1.18) brightness(1.04) drop-shadow(0 0 8px rgba(132, 232, 76, 0.55));
+  animation: rm-portal-rotate 20s linear infinite;
+  pointer-events: none;
+}
+
+html.light[data-accent='rickmorty'] .qring-portal-core {
+  opacity: 0.68;
+  filter: saturate(1.12) drop-shadow(0 0 5px rgba(43, 147, 72, 0.35));
+}
+
+html[data-accent='rickmorty'] .qring-svg {
+  position: relative;
+  z-index: 1;
+}
+
+html[data-accent='rickmorty'] .qring-track {
+  stroke: rgba(8, 16, 28, 0.38);
+}
+
+html.light[data-accent='rickmorty'] .qring-track {
+  stroke: rgba(15, 23, 42, 0.16);
+}
+
+html[data-accent='rickmorty'] .qring-arc.tone-ok {
+  filter: drop-shadow(0 0 2px rgba(7, 15, 28, 0.78)) drop-shadow(0 0 5px rgba(151, 240, 86, 0.72));
+}
+
+html.light[data-accent='rickmorty'] .qring-arc.tone-ok {
+  filter: drop-shadow(0 0 1.5px rgba(15, 23, 42, 0.38)) drop-shadow(0 0 4px rgba(43, 147, 72, 0.45));
+}
+
+/* Subtle Rick's Space Cruiser watermark on the right side of the Gemini Models quota card */
+html[data-accent='rickmorty'] .quota-group.qring-card.is-gemini {
+  overflow: hidden;
+}
+
+html[data-accent='rickmorty'] .quota-group.qring-card.is-gemini > * {
+  position: relative;
+  z-index: 1;
+}
+
+html[data-accent='rickmorty'] .quota-group.qring-card.is-gemini::after {
+  content: '';
+  position: absolute;
+  right: -24px;
+  bottom: -14px;
+  width: 176px;
+  height: 98px;
+  background-image: var(--rm-ship-img);
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: right bottom;
+  opacity: var(--rm-ship-opacity, 0.22);
+  filter: var(--rm-ship-filter, none);
+  -webkit-mask-image: linear-gradient(102deg, transparent 0%, rgba(0, 0, 0, 0.5) 26%, rgba(0, 0, 0, 0.96) 62%, rgba(0, 0, 0, 0.85) 100%);
+  mask-image: linear-gradient(102deg, transparent 0%, rgba(0, 0, 0, 0.5) 26%, rgba(0, 0, 0, 0.96) 62%, rgba(0, 0, 0, 0.85) 100%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* Subtle matching portal core inside Cache Hit mini donut */
+html[data-accent='rickmorty'] .qperf-cache .qperf-ring {
+  position: relative;
+}
+
+html[data-accent='rickmorty'] .qperf-cache .qperf-ring::before {
+  content: '';
+  position: absolute;
+  inset: 6px;
+  border-radius: 50%;
+  background-image: var(--rm-portal-img);
+  background-size: cover;
+  background-position: center;
+  opacity: 0.28;
+  animation: rm-portal-rotate 26s linear infinite reverse;
+  pointer-events: none;
+}
+
+html[data-accent='rickmorty'] .qperf-cache .qperf-ring svg {
+  position: relative;
+  z-index: 1;
+}
+
+@keyframes rm-portal-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-accent='rickmorty'] .qring-portal-core,
+  html[data-accent='rickmorty'] .qperf-cache .qperf-ring::before {
+    animation: none;
+  }
+}
+
+@media (max-width: 330px) {
+  .rm-banner {
+    height: 60px;
+  }
+  .rm-logo-img {
+    height: 30px;
+    max-width: 142px;
+  }
+  .rm-sub-txt {
+    display: none;
+  }
+  .rm-duo-wrap {
+    height: 60px;
+  }
+  .rm-duo-img {
+    height: 58px;
+  }
+}
+
+/* --- Tom & Jerry (1940 Classic Chase) Theme --- */
+html[data-accent='tomjerry'] {
+  --canvas-bg: #f9f5ee;
+  --surface-bg: #ffffff;
+  --surface-border: #e6dac6;
+  --seg-track: #f2eadc;
+  --ok: #c47412;
+  --ok-soft: color-mix(in srgb, #d98218 13%, transparent);
+  --warn: #d97706;
+  --bad: #c93838;
+  --bad-soft: color-mix(in srgb, #c93838 14%, transparent);
+  --accent-main: #c47412;
+  --accent-sub: #3b6998;
+  --accent-surface: color-mix(in srgb, #f4b942 9%, transparent);
+  --cost-color: #3b6998;
+  --chart-1: #d98218;
+  --chart-2: #3b6998;
+  --chart-3: #c93838;
+  --chart-4: #eab308;
+  --chart-5: #64748b;
+  --chart-6: #b45309;
+  --kpi-c-tokens: #c47412;
+  --kpi-c-cost: #3b6998;
+  --kpi-c-req: #c93838;
+  --kpi-c-cache: #c47412;
+  --kpi-c-speed: #d97706;
+  --meter-from: #c47412;
+  --meter-to: #f4b942;
+  --ring-outer-from: #fde047;
+  --ring-outer-to: #d97706;
+  --ring-outer-solid: #c47412;
+  --ring-inner-from: #7ea9d6;
+  --ring-inner-to: #3b6998;
+  --ring-inner-solid: #3b6998;
+  --heat-tokens: #d98218;
+  --heat-calls: #3b6998;
+  --heat-cost: #c93838;
+  --cy-series-1: color-mix(in srgb, #c47412 92%, var(--ink-primary));
+  --cy-series-2: color-mix(in srgb, #3b6998 92%, var(--ink-primary));
+  --tj-banner-bg: linear-gradient(108deg, #ffffff 0%, #fdf7ec 55%, #f6e7cb 100%);
+  --tj-banner-border: #e5cfa8;
+  --tj-sheen-bg: radial-gradient(circle at 86% 55%, rgba(244, 185, 66, 0.24) 0%, transparent 56%);
+  --tj-era-fg: #b92b2b;
+  --tj-era-bg: rgba(201, 56, 56, 0.1);
+  --tj-era-border: rgba(201, 56, 56, 0.28);
+  --tj-sub-fg: rgba(45, 34, 24, 0.56);
+  --tj-logo-shadow: drop-shadow(0 1px 1.5px rgba(45, 25, 10, 0.22));
+  --tj-duo-shadow: drop-shadow(0 2px 5px rgba(60, 40, 20, 0.2));
+  --tj-hole-opacity: 0.22;
+  --tj-hole-filter: saturate(0.92) contrast(1.02);
+}
+
+html.dark[data-accent='tomjerry'] {
+  --canvas-bg: #141217;
+  --surface-bg: #1c1920;
+  --surface-border: color-mix(in srgb, #f4b942 18%, #2e2935);
+  --surface-shadow: 0 2px 6px rgba(6, 4, 10, 0.44);
+  --seg-track: rgba(244, 224, 190, 0.07);
+  --seg-active-bg: #2a2530;
+  --seg-active-shadow: 0 1px 2px rgba(6, 4, 10, 0.5);
+  --ok: #f4b942;
+  --ok-soft: color-mix(in srgb, #f4b942 14%, transparent);
+  --warn: #fb923c;
+  --bad: #f06565;
+  --accent-main: #f4b942;
+  --accent-sub: #7ca8d6;
+  --accent-surface: color-mix(in srgb, #f4b942 8%, transparent);
+  --cost-color: #7ca8d6;
+  --chart-1: #f4b942;
+  --chart-2: #7ca8d6;
+  --chart-3: #e35d5d;
+  --chart-4: #fbbf24;
+  --chart-5: #94a3b8;
+  --chart-6: #f59e0b;
+  --kpi-c-tokens: #f4b942;
+  --kpi-c-cost: #7ca8d6;
+  --kpi-c-req: #e35d5d;
+  --kpi-c-cache: #f4b942;
+  --kpi-c-speed: #fbbf24;
+  --meter-from: #eab308;
+  --meter-to: #fde047;
+  --ring-outer-from: #fef08a;
+  --ring-outer-to: #eab308;
+  --ring-outer-solid: #f4b942;
+  --ring-inner-from: #a7c8ea;
+  --ring-inner-to: #5b88b8;
+  --ring-inner-solid: #7ca8d6;
+  --heat-tokens: #f4b942;
+  --heat-calls: #7ca8d6;
+  --heat-cost: #e35d5d;
+  --cy-series-1: #f4b942;
+  --cy-series-2: #7ca8d6;
+  --tj-banner-bg: linear-gradient(108deg, #1b151e 0%, #241c24 55%, #2b2016 100%);
+  --tj-banner-border: color-mix(in srgb, #f4b942 26%, #312935);
+  --tj-sheen-bg: radial-gradient(circle at 86% 55%, rgba(244, 185, 66, 0.2) 0%, transparent 56%);
+  --tj-era-fg: #ffd966;
+  --tj-era-bg: rgba(224, 83, 83, 0.22);
+  --tj-era-border: rgba(244, 185, 66, 0.36);
+  --tj-sub-fg: rgba(235, 224, 206, 0.62);
+  --tj-logo-shadow: drop-shadow(0 0 6px rgba(244, 185, 66, 0.32));
+  --tj-duo-shadow: drop-shadow(0 0 8px rgba(244, 185, 66, 0.24));
+  --tj-hole-opacity: 0.26;
+  --tj-hole-filter: brightness(0.92) saturate(1.06) drop-shadow(0 0 8px rgba(244, 185, 66, 0.2));
+}
+
+html.dark[data-accent='tomjerry'] body {
+  background-image:
+    radial-gradient(circle at 88% 0%, rgba(244, 185, 66, 0.06) 0%, transparent 42%),
+    radial-gradient(circle at 8% 12%, rgba(124, 168, 214, 0.05) 0%, transparent 38%);
+  background-attachment: fixed;
+}
+
+/* Compact Tom & Jerry (1940) Header Strip */
+.tj-banner {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 68px;
+  padding: 0 10px 0 13px;
+  border-radius: 12px;
+  background: var(--tj-banner-bg);
+  border: 1px solid var(--tj-banner-border);
+  box-shadow: var(--surface-shadow);
+  overflow: hidden;
+  user-select: none;
+}
+
+.tj-sheen {
+  position: absolute;
+  inset: 0;
+  background: var(--tj-sheen-bg);
+  pointer-events: none;
+}
+
+.tj-brand {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.tj-logo-img {
+  height: 30px;
+  width: auto;
+  max-width: 172px;
+  object-fit: contain;
+  object-position: left center;
+  display: block;
+  filter: var(--tj-logo-shadow);
+}
+
+.tj-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-left: 2px;
+}
+
+.tj-era-pill {
+  font-family: 'TJ Vintage', ui-monospace, monospace;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 1px 6px 0.5px;
+  border-radius: 999px;
+  color: var(--tj-era-fg);
+  background: var(--tj-era-bg);
+  border: 1px solid var(--tj-era-border);
+}
+
+.tj-sub-txt {
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  color: var(--tj-sub-fg);
+  white-space: nowrap;
+}
+
+.tj-duo-wrap {
+  position: relative;
+  z-index: 1;
+  height: 68px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  flex: none;
+  margin-right: -2px;
+}
+
+.tj-duo-img {
+  position: relative;
+  height: 66px;
+  width: auto;
+  display: block;
+  object-fit: contain;
+  object-position: bottom right;
+  filter: var(--tj-duo-shadow);
+}
+
+/* Classic Vintage Cartoon Title-Card Section Headings */
+html[data-accent='tomjerry'] .collapse-btn > span,
+html[data-accent='tomjerry'] .quota-gname {
+  font-family: 'TJ Vintage', 'YouYuan', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: #c93838;
+  text-shadow:
+    0.6px 0.8px 0 rgba(56, 28, 12, 0.34),
+    0 0 5px rgba(244, 185, 66, 0.45);
+}
+
+html[data-accent='tomjerry'] .quota-gname {
+  font-size: 13.5px;
+  letter-spacing: 0.05em;
+}
+
+html.dark[data-accent='tomjerry'] .collapse-btn > span {
+  font-size: 13px;
+  color: #ffd65c;
+  text-shadow:
+    -0.8px -0.8px 0 #26140c,
+    0.9px 1px 0 #26140c,
+    0 0 6px rgba(224, 83, 83, 0.62),
+    0 0 11px rgba(244, 185, 66, 0.32);
+}
+
+html.dark[data-accent='tomjerry'] .quota-gname {
+  font-size: 13.5px;
+  color: #f25c54;
+  text-shadow:
+    -0.8px -0.8px 0 #1f0e0a,
+    1px 1px 0 #1f0e0a,
+    0 0 6px rgba(244, 185, 66, 0.62);
+}
+
+/* Full Rotating Swiss Cheese Medallion Behind Concentric Quota Ring */
+html[data-accent='tomjerry'] .qring-wrap {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  overflow: visible;
+}
+
+html[data-accent='tomjerry'] .qring-wrap::before {
+  content: '';
+  position: absolute;
+  inset: -7px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    rgba(244, 185, 66, 0.28) 0%,
+    rgba(244, 185, 66, 0.12) 52%,
+    transparent 76%
+  );
+  pointer-events: none;
+}
+
+html[data-accent='tomjerry'] .qring-portal-core {
+  display: block;
+  position: absolute;
+  inset: -2px;
+  background-image: var(--tj-cheese-img);
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: center;
+  opacity: 0.66;
+  filter: saturate(1.06) drop-shadow(0 0 6px rgba(244, 185, 66, 0.42));
+  animation: rm-portal-rotate 28s linear infinite;
+  pointer-events: none;
+}
+
+html.light[data-accent='tomjerry'] .qring-portal-core {
+  opacity: 0.56;
+  filter: saturate(1.02) drop-shadow(0 0 4px rgba(196, 116, 18, 0.26));
+}
+
+html[data-accent='tomjerry'] .qring-svg {
+  position: relative;
+  z-index: 1;
+}
+
+html[data-accent='tomjerry'] .qring-track {
+  stroke: rgba(24, 16, 12, 0.38);
+}
+
+html.light[data-accent='tomjerry'] .qring-track {
+  stroke: rgba(45, 28, 12, 0.16);
+}
+
+html[data-accent='tomjerry'] .qring-arc.tone-ok {
+  filter: drop-shadow(0 0 2px rgba(22, 14, 10, 0.72)) drop-shadow(0 0 4px rgba(244, 185, 66, 0.65));
+}
+
+html.light[data-accent='tomjerry'] .qring-arc.tone-ok {
+  filter: drop-shadow(0 0 1.5px rgba(45, 28, 12, 0.34)) drop-shadow(0 0 3px rgba(196, 116, 18, 0.4));
+}
+
+/* Jerry's Arched Mouse Hole & Cheese Watermark on the Right of Gemini Models Card */
+html[data-accent='tomjerry'] .quota-group.qring-card.is-gemini {
+  overflow: hidden;
+}
+
+html[data-accent='tomjerry'] .quota-group.qring-card.is-gemini > * {
+  position: relative;
+  z-index: 1;
+}
+
+html[data-accent='tomjerry'] .quota-group.qring-card.is-gemini::after {
+  content: '';
+  position: absolute;
+  right: -18px;
+  bottom: -10px;
+  width: 152px;
+  height: 112px;
+  background-image: var(--tj-hole-img);
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: right bottom;
+  opacity: var(--tj-hole-opacity, 0.24);
+  filter: var(--tj-hole-filter, none);
+  -webkit-mask-image: linear-gradient(100deg, transparent 0%, rgba(0, 0, 0, 0.5) 26%, rgba(0, 0, 0, 0.96) 62%, rgba(0, 0, 0, 0.9) 100%);
+  mask-image: linear-gradient(100deg, transparent 0%, rgba(0, 0, 0, 0.5) 26%, rgba(0, 0, 0, 0.96) 62%, rgba(0, 0, 0, 0.9) 100%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* Subtle cheese disc inside Cache Hit mini donut */
+html[data-accent='tomjerry'] .qperf-cache .qperf-ring {
+  position: relative;
+}
+
+html[data-accent='tomjerry'] .qperf-cache .qperf-ring::before {
+  content: '';
+  position: absolute;
+  inset: 6px;
+  background-image: var(--tj-cheese-img);
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: center;
+  opacity: 0.32;
+  animation: rm-portal-rotate 32s linear infinite reverse;
+  pointer-events: none;
+}
+
+html[data-accent='tomjerry'] .qperf-cache .qperf-ring svg {
+  position: relative;
+  z-index: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-accent='tomjerry'] .qring-portal-core,
+  html[data-accent='tomjerry'] .qperf-cache .qperf-ring::before {
+    animation: none;
+  }
+}
+
+@media (max-width: 330px) {
+  .tj-banner {
+    height: 60px;
+  }
+  .tj-logo-img {
+    height: 24px;
+    max-width: 138px;
+  }
+  .tj-sub-txt {
+    display: none;
+  }
+  .tj-duo-wrap {
+    height: 60px;
+  }
+  .tj-duo-img {
+    height: 58px;
+  }
+}
+
+/* --- Brawl Stars (Starr Park Arena) Theme --- */
+html[data-accent='brawlstars'] {
+  --canvas-bg: #f3f6fc;
+  --surface-bg: #ffffff;
+  --surface-border: #d7e1f2;
+  --seg-track: #e9effa;
+  --ok: #c77b00;
+  --ok-soft: color-mix(in srgb, #f59e0b 14%, transparent);
+  --warn: #d97706;
+  --bad: #dc2626;
+  --bad-soft: color-mix(in srgb, #dc2626 14%, transparent);
+  --accent-main: #c77b00;
+  --accent-sub: #7e22ce;
+  --accent-surface: color-mix(in srgb, #ffce2b 10%, transparent);
+  --cost-color: #7e22ce;
+  --chart-1: #d98200;
+  --chart-2: #8b5cf6;
+  --chart-3: #e11d48;
+  --chart-4: #0284c7;
+  --chart-5: #16a34a;
+  --chart-6: #f59e0b;
+  --kpi-c-tokens: #c77b00;
+  --kpi-c-cost: #7e22ce;
+  --kpi-c-req: #e11d48;
+  --kpi-c-cache: #c77b00;
+  --kpi-c-speed: #0284c7;
+  --meter-from: #d97706;
+  --meter-to: #ffce2b;
+  --ring-outer-from: #ffe45e;
+  --ring-outer-to: #d97706;
+  --ring-outer-solid: #c77b00;
+  --ring-inner-from: #c084fc;
+  --ring-inner-to: #7e22ce;
+  --ring-inner-solid: #7e22ce;
+  --heat-tokens: #d98200;
+  --heat-calls: #8b5cf6;
+  --heat-cost: #e11d48;
+  --cy-series-1: color-mix(in srgb, #c77b00 92%, var(--ink-primary));
+  --cy-series-2: color-mix(in srgb, #7e22ce 92%, var(--ink-primary));
+  --bs-banner-bg: linear-gradient(108deg, #ffffff 0%, #eef3ff 54%, #fef5d8 100%);
+  --bs-banner-border: #cedaf2;
+  --bs-sheen-bg: repeating-linear-gradient(
+    -24deg,
+    rgba(139, 92, 246, 0.04) 0px,
+    rgba(139, 92, 246, 0.04) 14px,
+    transparent 14px,
+    transparent 30px
+  );
+  --bs-tag-fg: #a16207;
+  --bs-tag-bg: rgba(255, 206, 43, 0.24);
+  --bs-tag-border: rgba(217, 119, 6, 0.34);
+  --bs-sub-fg: rgba(30, 41, 78, 0.58);
+  --bs-logo-shadow: drop-shadow(0 1.5px 2px rgba(15, 23, 42, 0.22));
+  --bs-duo-shadow: drop-shadow(0 2px 5px rgba(30, 41, 78, 0.22));
+  --bs-box-opacity: 0.2;
+  --bs-box-filter: saturate(0.92) contrast(1.03);
+}
+
+html.dark[data-accent='brawlstars'] {
+  --canvas-bg: #0f1326;
+  --surface-bg: #161c36;
+  --surface-border: color-mix(in srgb, #ffce2b 20%, #273259);
+  --surface-shadow: 0 2px 6px rgba(4, 7, 20, 0.48);
+  --seg-track: rgba(148, 163, 224, 0.09);
+  --seg-active-bg: #232c52;
+  --seg-active-shadow: 0 1px 2px rgba(4, 7, 20, 0.55);
+  --ok: #ffce2b;
+  --ok-soft: color-mix(in srgb, #ffce2b 15%, transparent);
+  --warn: #fb923c;
+  --bad: #f43f5e;
+  --accent-main: #ffce2b;
+  --accent-sub: #c084fc;
+  --accent-surface: color-mix(in srgb, #ffce2b 9%, transparent);
+  --cost-color: #c084fc;
+  --chart-1: #ffce2b;
+  --chart-2: #c084fc;
+  --chart-3: #fb7185;
+  --chart-4: #38bdf8;
+  --chart-5: #4ade80;
+  --chart-6: #fbbf24;
+  --kpi-c-tokens: #ffce2b;
+  --kpi-c-cost: #c084fc;
+  --kpi-c-req: #fb7185;
+  --kpi-c-cache: #ffce2b;
+  --kpi-c-speed: #38bdf8;
+  --meter-from: #f59e0b;
+  --meter-to: #ffe45e;
+  --ring-outer-from: #fff07c;
+  --ring-outer-to: #f59e0b;
+  --ring-outer-solid: #ffce2b;
+  --ring-inner-from: #e9d5ff;
+  --ring-inner-to: #a855f7;
+  --ring-inner-solid: #c084fc;
+  --heat-tokens: #ffce2b;
+  --heat-calls: #c084fc;
+  --heat-cost: #fb7185;
+  --cy-series-1: #ffce2b;
+  --cy-series-2: #c084fc;
+  --bs-banner-bg: linear-gradient(108deg, #131936 0%, #1c2452 54%, #2d1e48 100%);
+  --bs-banner-border: color-mix(in srgb, #ffce2b 30%, #2c3866);
+  --bs-sheen-bg: repeating-linear-gradient(
+    -24deg,
+    rgba(255, 206, 43, 0.045) 0px,
+    rgba(255, 206, 43, 0.045) 14px,
+    transparent 14px,
+    transparent 30px
+  );
+  --bs-tag-fg: #ffce2b;
+  --bs-tag-bg: rgba(255, 206, 43, 0.16);
+  --bs-tag-border: rgba(255, 206, 43, 0.42);
+  --bs-sub-fg: rgba(214, 224, 250, 0.68);
+  --bs-logo-shadow: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.45));
+  --bs-duo-shadow: drop-shadow(0 0 8px rgba(192, 132, 252, 0.3));
+  --bs-box-opacity: 0.25;
+  --bs-box-filter: brightness(0.95) saturate(1.1) drop-shadow(0 0 8px rgba(192, 132, 252, 0.28));
+}
+
+html.dark[data-accent='brawlstars'] body {
+  background-image:
+    radial-gradient(circle at 88% 0%, rgba(255, 206, 43, 0.065) 0%, transparent 42%),
+    radial-gradient(circle at 8% 12%, rgba(168, 85, 247, 0.06) 0%, transparent 40%);
+  background-attachment: fixed;
+}
+
+/* Compact Brawl Stars (Starr Park) Header Strip */
+.bs-banner {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 68px;
+  padding: 0 10px 0 13px;
+  border-radius: 12px;
+  background: var(--bs-banner-bg);
+  border: 1px solid var(--bs-banner-border);
+  box-shadow: var(--surface-shadow);
+  overflow: hidden;
+  user-select: none;
+}
+
+.bs-sheen {
+  position: absolute;
+  inset: 0;
+  background: var(--bs-sheen-bg);
+  pointer-events: none;
+}
+
+.bs-brand {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bs-logo-img {
+  height: 36px;
+  width: auto;
+  max-width: 152px;
+  object-fit: contain;
+  object-position: left center;
+  display: block;
+  filter: var(--bs-logo-shadow);
+}
+
+.bs-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-left: 1px;
+}
+
+.bs-tag-pill {
+  font-family: 'Brawl Lilita', system-ui, sans-serif;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  padding: 0.5px 6px;
+  border-radius: 999px;
+  color: var(--bs-tag-fg);
+  background: var(--bs-tag-bg);
+  border: 1px solid var(--bs-tag-border);
+}
+
+.bs-sub-txt {
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  color: var(--bs-sub-fg);
+  white-space: nowrap;
+}
+
+.bs-duo-wrap {
+  position: relative;
+  z-index: 1;
+  height: 68px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  flex: none;
+  margin-right: -2px;
+}
+
+.bs-duo-img {
+  position: relative;
+  height: 65px;
+  width: auto;
+  display: block;
+  object-fit: contain;
+  object-position: bottom right;
+  filter: var(--bs-duo-shadow);
+}
+
+/* Official Brawl Stars Arcade Title Typography (Lilita One + Thick Black Outline & Trophy Gold) */
+html[data-accent='brawlstars'] .collapse-btn > span,
+html[data-accent='brawlstars'] .quota-gname {
+  font-family: 'Brawl Lilita', 'YouYuan', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  color: #d97706;
+  text-shadow:
+    -0.5px -0.5px 0 rgba(15, 23, 42, 0.36),
+    0.8px 1px 0 rgba(15, 23, 42, 0.34),
+    0 0 5px rgba(255, 206, 43, 0.45);
+}
+
+html[data-accent='brawlstars'] .quota-gname {
+  font-size: 14px;
+  letter-spacing: 0.04em;
+  color: #7e22ce;
+  text-shadow:
+    -0.5px -0.5px 0 rgba(15, 23, 42, 0.3),
+    0.8px 1px 0 rgba(15, 23, 42, 0.3),
+    0 0 5px rgba(192, 132, 252, 0.42);
+}
+
+html.dark[data-accent='brawlstars'] .collapse-btn > span {
+  font-size: 13px;
+  color: #ffd43b;
+  text-shadow:
+    -0.9px -0.9px 0 #090d1e,
+    0.9px -0.9px 0 #090d1e,
+    -0.9px 1px 0 #090d1e,
+    1px 1.4px 0 #090d1e,
+    0 0 8px rgba(192, 132, 252, 0.42);
+}
+
+html.dark[data-accent='brawlstars'] .quota-gname {
+  font-size: 14.5px;
+  color: #ffe047;
+  text-shadow:
+    -1px -1px 0 #090d1e,
+    1px -1px 0 #090d1e,
+    -1px 1.2px 0 #090d1e,
+    1px 1.6px 0 #090d1e,
+    0 0 8px rgba(255, 206, 43, 0.45);
+}
+
+/* Full Rotating Brawl Star Skull Emblem Behind Concentric Quota Ring */
+html[data-accent='brawlstars'] .qring-wrap {
+  position: relative;
+  width: 76px;
+  height: 76px;
+  overflow: visible;
+}
+
+html[data-accent='brawlstars'] .qring-wrap::before {
+  content: '';
+  position: absolute;
+  inset: -7px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    rgba(255, 206, 43, 0.3) 0%,
+    rgba(168, 85, 247, 0.14) 52%,
+    transparent 76%
+  );
+  pointer-events: none;
+}
+
+html[data-accent='brawlstars'] .qring-portal-core {
+  display: block;
+  position: absolute;
+  inset: -3px;
+  background-image: var(--bs-emblem-img);
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: center;
+  opacity: 0.72;
+  filter: saturate(1.1) drop-shadow(0 0 7px rgba(255, 206, 43, 0.48));
+  animation: rm-portal-rotate 24s linear infinite;
+  pointer-events: none;
+}
+
+html.light[data-accent='brawlstars'] .qring-portal-core {
+  opacity: 0.62;
+  filter: saturate(1.06) drop-shadow(0 0 5px rgba(217, 119, 6, 0.32));
+}
+
+html[data-accent='brawlstars'] .qring-svg {
+  position: relative;
+  z-index: 1;
+}
+
+html[data-accent='brawlstars'] .qring-track {
+  stroke: rgba(10, 14, 34, 0.44);
+}
+
+html.light[data-accent='brawlstars'] .qring-track {
+  stroke: rgba(15, 23, 42, 0.16);
+}
+
+html[data-accent='brawlstars'] .qring-arc.tone-ok {
+  filter: drop-shadow(0 0 2px rgba(8, 12, 28, 0.78)) drop-shadow(0 0 4.5px rgba(255, 206, 43, 0.65));
+}
+
+html.light[data-accent='brawlstars'] .qring-arc.tone-ok {
+  filter: drop-shadow(0 0 1.5px rgba(15, 23, 42, 0.36)) drop-shadow(0 0 3.5px rgba(199, 123, 0, 0.4));
+}
+
+/* Mega Box & Brawl Gems Watermark on the Right of Gemini Models Card */
+html[data-accent='brawlstars'] .quota-group.qring-card.is-gemini {
+  overflow: hidden;
+}
+
+html[data-accent='brawlstars'] .quota-group.qring-card.is-gemini > * {
+  position: relative;
+  z-index: 1;
+}
+
+html[data-accent='brawlstars'] .quota-group.qring-card.is-gemini::after {
+  content: '';
+  position: absolute;
+  right: -18px;
+  bottom: -12px;
+  width: 154px;
+  height: 112px;
+  background-image: var(--bs-box-img);
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: right bottom;
+  opacity: var(--bs-box-opacity, 0.24);
+  filter: var(--bs-box-filter, none);
+  -webkit-mask-image: linear-gradient(100deg, transparent 0%, rgba(0, 0, 0, 0.48) 26%, rgba(0, 0, 0, 0.96) 62%, rgba(0, 0, 0, 0.88) 100%);
+  mask-image: linear-gradient(100deg, transparent 0%, rgba(0, 0, 0, 0.48) 26%, rgba(0, 0, 0, 0.96) 62%, rgba(0, 0, 0, 0.88) 100%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+/* Subtle Brawl Star core inside Cache Hit mini donut */
+html[data-accent='brawlstars'] .qperf-cache .qperf-ring {
+  position: relative;
+}
+
+html[data-accent='brawlstars'] .qperf-cache .qperf-ring::before {
+  content: '';
+  position: absolute;
+  inset: 5px;
+  background-image: var(--bs-emblem-img);
+  background-size: contain;
+  background-repeat: no-repeat;
+  background-position: center;
+  opacity: 0.34;
+  animation: rm-portal-rotate 30s linear infinite reverse;
+  pointer-events: none;
+}
+
+html[data-accent='brawlstars'] .qperf-cache .qperf-ring svg {
+  position: relative;
+  z-index: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-accent='brawlstars'] .qring-portal-core,
+  html[data-accent='brawlstars'] .qperf-cache .qperf-ring::before {
+    animation: none;
+  }
+}
+
+@media (max-width: 330px) {
+  .bs-banner {
+    height: 60px;
+  }
+  .bs-logo-img {
+    height: 28px;
+    max-width: 128px;
+  }
+  .bs-sub-txt {
+    display: none;
+  }
+  .bs-duo-wrap {
+    height: 60px;
+  }
+  .bs-duo-img {
+    height: 58px;
+  }
 }
 
 /* Slim, theme-matched scrollbars with transparent tracks (no bright OS track/arrows) */
@@ -453,6 +1717,199 @@ select {
   margin-left: auto;
   font-size: 10px;
   color: var(--opt-c1);
+}
+
+/* --- Section Layout Popover (Order & Visibility) --- */
+.layout-btn {
+  position: relative;
+}
+
+.layout-btn.has-custom::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent-1, #10b981);
+}
+
+.layout-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 80;
+  width: 236px;
+  padding: 7px;
+  border-radius: 10px;
+  border: 1px solid var(--surface-border);
+  background: var(--orca-popover, var(--surface-bg));
+  color: var(--orca-popover-foreground, var(--ink-primary));
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.34);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+@media (prefers-color-scheme: light) {
+  .layout-pop {
+    background: #ffffff;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+  }
+}
+
+.layout-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 2px 2px;
+}
+
+.layout-reset-btn {
+  border: 0;
+  background: transparent;
+  color: var(--accent-1, #10b981);
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 2px 5px;
+  border-radius: 5px;
+}
+
+.layout-reset-btn:hover {
+  background: color-mix(in srgb, var(--accent-1, #10b981) 12%, transparent);
+}
+
+.layout-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.layout-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 6px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: color-mix(in srgb, var(--orca-foreground, #fff) 3%, transparent);
+  transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+}
+
+.layout-row:hover {
+  background: color-mix(in srgb, var(--orca-foreground, #fff) 7%, transparent);
+}
+
+.layout-row.is-hidden {
+  opacity: 0.54;
+}
+
+.layout-row.dragging {
+  opacity: 0.4;
+}
+
+.layout-row.drag-over {
+  border-color: var(--accent-1, #10b981);
+  background: color-mix(in srgb, var(--accent-1, #10b981) 12%, transparent);
+}
+
+.layout-grip {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ink-muted);
+  cursor: grab;
+  flex: none;
+}
+
+.layout-grip:active {
+  cursor: grabbing;
+}
+
+.layout-switch {
+  position: relative;
+  width: 26px;
+  height: 15px;
+  border-radius: 999px;
+  border: 1px solid var(--surface-border);
+  background: color-mix(in srgb, var(--orca-foreground, #fff) 12%, transparent);
+  padding: 0;
+  cursor: pointer;
+  flex: none;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.layout-switch::after {
+  content: '';
+  position: absolute;
+  top: 1.5px;
+  left: 1.5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ink-muted);
+  transition: transform 0.14s ease, background 0.14s ease;
+}
+
+.layout-switch.on {
+  background: var(--accent-1, #10b981);
+  border-color: transparent;
+}
+
+.layout-switch.on::after {
+  transform: translateX(11px);
+  background: #ffffff;
+}
+
+.layout-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.layout-arrows {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.layout-mv-btn {
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ink-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+}
+
+.layout-mv-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--orca-foreground, #fff) 10%, transparent);
+  color: var(--ink-primary);
+}
+
+.layout-mv-btn:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
+.layout-pop-hint {
+  font-size: 10px;
+  color: var(--ink-muted);
+  text-align: center;
+  padding-top: 2px;
 }
 
 /* --- Top Header & Segmented Controls --- */
@@ -643,7 +2100,39 @@ html[data-accent] .quota-mode-btn.highlight {
 .filter-main-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
+}
+
+.filter-main-row .topbar-right {
+  margin-left: 0;
+  flex: none;
+}
+
+.period-segs-compact {
+  border-radius: 7px;
+  padding: 1.5px;
+  gap: 1px;
+}
+
+.period-segs-compact button {
+  padding: 2.5px 6.5px;
+  border-radius: 5.5px;
+  font-size: 10.5px;
+}
+
+.section-range-wrap {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--surface-border);
+}
+
+.kpi-period-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.analytics-empty {
+  padding: 16px 12px;
 }
 
 .ctrl {
@@ -945,12 +2434,8 @@ html.dark .kpi-card {
   grid-column: span 3;
 }
 
-.kpi-stat {
-  grid-column: span 3;
-}
-
-/* Narrow (< 520px): 5th card (Output Speed) spans full width horizontally */
-.kpi-speed {
+/* Narrow (< 520px): 3rd card (Requests) spans full width horizontally */
+.kpi-req {
   grid-column: span 6;
   flex-direction: row;
   align-items: center;
@@ -959,24 +2444,24 @@ html.dark .kpi-card {
   padding: 8px 11px;
 }
 
-.kpi-speed-meta {
+.kpi-req-meta {
   display: flex;
   flex-direction: column;
   gap: 2px;
   min-width: 0;
 }
 
-.kpi-speed-val {
+.kpi-req-val {
   margin-top: 0;
   flex: none;
 }
 
 @container panel (min-width: 520px) {
-  .kpi-stat {
+  .kpi-hero {
     grid-column: span 2;
   }
 
-  .kpi-speed {
+  .kpi-req {
     grid-column: span 2;
     flex-direction: column;
     align-items: stretch;
@@ -985,15 +2470,15 @@ html.dark .kpi-card {
     padding: 9px 11px;
   }
 
-  .kpi-speed-meta {
+  .kpi-req-meta {
     display: contents;
   }
 
-  .kpi-speed-meta .kpi-sub {
+  .kpi-req-meta .kpi-sub {
     order: 3;
   }
 
-  .kpi-speed-val {
+  .kpi-req-val {
     order: 2;
     margin-top: 1px;
   }
@@ -1209,6 +2694,8 @@ html.dark .kpi-card {
   border-radius: 4px;
   padding: 1px 6px;
   font-size: 10.5px;
+  white-space: nowrap;
+  flex: none;
   cursor: pointer;
 }
 
@@ -1393,6 +2880,151 @@ html.dark .kpi-card {
   white-space: nowrap;
 }
 
+/* --- Integrated Cache Hit Donut + Speed Gauge Mini Charts inside Quota Card --- */
+.qperf-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.qperf-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--surface-border) 90%, transparent);
+  background: color-mix(in srgb, var(--orca-foreground, #fff) 2.5%, transparent);
+  min-width: 0;
+  overflow: hidden;
+  transition: border-color 0.15s ease;
+}
+
+.qperf-cache {
+  --qperf-accent: var(--ring-outer-solid, #10b981);
+}
+
+.qperf-speed {
+  --qperf-accent: var(--kpi-c-speed, #f59e0b);
+}
+
+html.dark .qperf-card {
+  background:
+    radial-gradient(100% 100% at 0% 0%, color-mix(in srgb, var(--qperf-accent) 9%, transparent), transparent 65%),
+    color-mix(in srgb, var(--orca-foreground, #fff) 3%, transparent);
+}
+
+.qperf-card:hover {
+  border-color: color-mix(in srgb, var(--qperf-accent) 38%, var(--surface-border));
+}
+
+.qperf-gauge {
+  width: 44px;
+  height: 44px;
+  flex: none;
+  display: grid;
+  place-items: center;
+}
+
+.qperf-svg {
+  width: 44px;
+  height: 44px;
+  display: block;
+  overflow: visible;
+}
+
+.qperf-tip-dot {
+  fill: var(--orca-foreground, #ffffff);
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--ring-outer-from, #34d399) 75%, transparent));
+}
+
+.qperf-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.qperf-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+}
+
+.qperf-label {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.qperf-spark {
+  width: 34px;
+  max-width: 34px;
+  min-width: 0;
+  height: 12px;
+  flex: 0 1 34px;
+  color: var(--ring-outer-solid, #10b981);
+  opacity: 0.78;
+}
+
+@container panel (max-width: 410px) {
+  .qperf-card {
+    gap: 7px;
+    padding: 7px 8px;
+  }
+
+  .qperf-gauge,
+  .qperf-svg {
+    width: 38px;
+    height: 38px;
+  }
+
+  .qperf-spark {
+    width: 28px;
+    max-width: 28px;
+    flex-basis: 28px;
+  }
+}
+
+@container panel (max-width: 330px) {
+  .qperf-spark {
+    display: none;
+  }
+}
+
+.qperf-val-row {
+  display: flex;
+  align-items: baseline;
+  gap: 3px;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.qperf-unit {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.qperf-sub {
+  font-size: 9.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .quota-err {
   display: flex;
   align-items: center;
@@ -1405,6 +3037,95 @@ html.dark .kpi-card {
 .quota-stale-err {
   font-size: 10px;
   color: var(--warn);
+}
+
+/* --- 60s Pre-Switch Auto Wakeup Confirmation Card --- */
+.wakeup-confirm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in srgb, var(--warn) 48%, var(--surface-border));
+}
+
+.wakeup-confirm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wakeup-confirm-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--ink-primary);
+  min-width: 0;
+}
+
+.wakeup-ind.warn-pulse {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--warn);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 25%, transparent);
+}
+
+.wakeup-confirm-cd {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--warn);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-bg);
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--surface-border));
+  flex: none;
+}
+
+.wakeup-confirm-desc {
+  font-size: 10px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+
+.wakeup-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.wakeup-confirm-actions .btn-mini {
+  border: 1px solid var(--surface-border);
+  background: var(--surface-bg);
+  color: var(--ink-primary);
+  border-radius: 6px;
+  padding: 3.5px 9px;
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.wakeup-confirm-actions .btn-mini:hover {
+  border-color: var(--ink-muted);
+}
+
+.wakeup-confirm-actions .btn-mini.primary {
+  background: var(--warn);
+  border-color: var(--warn);
+  color: var(--surface-bg);
+  font-weight: 600;
+}
+
+.wakeup-confirm-actions .btn-mini.ghost {
+  background: transparent;
+  color: var(--ink-muted);
 }
 
 /* --- Antigravity Account Switcher & Process Guard --- */
@@ -1762,6 +3483,33 @@ html.dark .kpi-card {
   text-overflow: ellipsis;
 }
 
+.acct-u-dot {
+  opacity: 0.5;
+}
+
+.acct-c-val {
+  flex: none;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.acct-c-val.tone-ok {
+  color: var(--ok);
+}
+
+.acct-c-val.tone-warn {
+  color: var(--warn);
+}
+
+.acct-c-val.tone-bad {
+  color: var(--bad);
+}
+
+.acct-c-val.tone-muted {
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
 .acct-chip-del {
   border: 0;
   border-left: 1px solid var(--orca-border, rgba(128, 128, 128, 0.2));
@@ -1913,6 +3661,522 @@ html.dark .kpi-card {
 .btn-warn:disabled {
   opacity: 0.55;
   cursor: default;
+}
+
+/* --- Account Past Cycles Dual-Track Linked Line Chart (Linear / Vercel Minimal Style) --- */
+.cycles-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.cy-help-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-muted);
+  opacity: 0.65;
+  cursor: help;
+  transition: opacity 0.14s ease, color 0.14s ease;
+}
+
+.cy-help-ico:hover {
+  opacity: 1;
+  color: var(--ink-primary);
+}
+
+.cycles-head-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+  font-size: 10.5px;
+}
+
+.cy-segs {
+  border: 0;
+  background: var(--seg-track);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 1px;
+}
+
+.cy-segs button {
+  padding: 2.5px 7px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.cy-segs button.on {
+  background: var(--seg-active-bg);
+  color: var(--ink-primary);
+  font-weight: 600;
+  box-shadow: var(--seg-active-shadow);
+}
+
+.cycles-body {
+  gap: 6px;
+}
+
+.cycles-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.cy-line-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  color: var(--ink-muted);
+}
+
+.cy-key-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.cy-key-item::before {
+  content: '';
+  display: inline-block;
+  width: 11px;
+  height: 0;
+  border-top: 1.8px solid currentColor;
+  opacity: 0.72;
+}
+
+.cy-key-item.dashed::before {
+  border-top-width: 1.2px;
+  border-top-style: dashed;
+  opacity: 0.6;
+}
+
+.cy-key-sep {
+  opacity: 0.45;
+}
+
+.cycles-subbar-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cy-past-btn {
+  border: 0;
+  background: var(--seg-track);
+  color: var(--ink-muted);
+  border-radius: 6px;
+  padding: 3.5px 8px;
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.cy-past-btn:hover {
+  color: var(--ink-primary);
+}
+
+.cy-past-btn.on {
+  background: var(--seg-active-bg);
+  color: var(--ink-primary);
+  font-weight: 600;
+  box-shadow: var(--seg-active-shadow);
+}
+
+.cy-chart-box {
+  position: relative;
+  width: 100%;
+  user-select: none;
+}
+
+.cy-svg {
+  width: 100%;
+  height: 242px;
+  display: block;
+  overflow: visible;
+}
+
+.cy-grid {
+  stroke: var(--cy-grid);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+
+.cy-axis-base {
+  stroke: var(--cy-axis-base);
+  stroke-width: 1;
+}
+
+.cy-pct-ceil {
+  stroke: var(--cy-pct-ceil);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+
+.cy-track-sep {
+  stroke: var(--cy-sep);
+  stroke-width: 1;
+}
+
+.cy-track-lbl {
+  fill: var(--ink-muted);
+  font-size: 8.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  opacity: 0.78;
+}
+
+.cy-axis-text {
+  fill: var(--ink-muted);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cy-axis-text.hi {
+  fill: var(--ink-primary);
+  font-weight: 600;
+}
+
+/* Per-account curves & focus state transitions */
+.cy-series {
+  transition: opacity 0.18s ease;
+}
+
+.cy-svg.has-focus .cy-series {
+  opacity: 0.15;
+}
+
+.cy-svg.has-focus .cy-series.is-focused {
+  opacity: 1;
+}
+
+.cy-headroom-band {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+
+.cy-svg.has-focus .cy-series.is-focused .cy-headroom-band {
+  opacity: var(--cy-band-opacity);
+}
+
+.cy-line-max {
+  fill: none;
+  stroke: var(--s-col);
+  stroke-width: 1.1;
+  stroke-dasharray: 4 4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: var(--cy-dash-opacity);
+  transition: opacity 0.18s ease;
+  pointer-events: none;
+}
+
+.cy-svg.has-focus .cy-series.is-focused .cy-line-max {
+  opacity: 0.78;
+}
+
+.cy-line-actual {
+  fill: none;
+  stroke: var(--s-col);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.cy-line-actual-tail {
+  fill: none;
+  stroke: var(--s-col);
+  stroke-width: 2;
+  stroke-dasharray: 4 3.5;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.cy-line-cache {
+  fill: none;
+  stroke: var(--s-col);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.cy-line-cache-tail {
+  fill: none;
+  stroke: var(--s-col);
+  stroke-width: 1.75;
+  stroke-dasharray: 3.5 3;
+  stroke-linecap: round;
+  pointer-events: none;
+}
+
+.cy-node-hollow {
+  fill: var(--surface-bg);
+  stroke: var(--s-col);
+  stroke-width: 1.85;
+  pointer-events: none;
+}
+
+.cy-node-single {
+  fill: var(--s-col);
+  pointer-events: none;
+}
+
+/* Hover Crosshair & Active Highlight Nodes */
+.cy-crosshair {
+  stroke: var(--cy-crosshair);
+  stroke-width: 1;
+  pointer-events: none;
+}
+
+.cy-hover-dot {
+  fill: var(--s-col);
+  stroke: var(--surface-bg);
+  stroke-width: 1.8;
+  pointer-events: none;
+}
+
+.cy-hover-dot.hollow {
+  fill: var(--surface-bg);
+  stroke: var(--s-col);
+  stroke-width: 2;
+}
+
+.cy-hit-col {
+  cursor: pointer;
+  outline: none;
+}
+
+/* Unified Floating Tooltip */
+.cy-tip {
+  position: absolute;
+  z-index: 25;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--cy-tip-bg);
+  color: var(--cy-tip-fg);
+  border: 1px solid var(--surface-border);
+  box-shadow: var(--cy-tip-shadow);
+  font-size: 10.5px;
+  white-space: nowrap;
+  min-width: 186px;
+}
+
+.cy-tip[hidden] {
+  display: none;
+}
+
+.cy-tip-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--cy-sep);
+  font-size: 11px;
+}
+
+.cy-tip-badge {
+  font-size: 9px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--seg-track);
+  color: var(--ink-muted);
+}
+
+.cy-tip-badge.current {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.cy-tip-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cy-tip-acct {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cy-tip-acct + .cy-tip-acct {
+  padding-top: 5px;
+  border-top: 1px dashed var(--cy-sep);
+}
+
+.cy-tip-acct-name {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.cy-tip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.cy-tip-mini-tag {
+  margin-left: auto;
+  font-size: 9px;
+  font-weight: 500;
+  color: var(--ink-muted);
+}
+
+.cy-tip-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, auto));
+  gap: 8px;
+}
+
+.cy-tip-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5px;
+}
+
+.cy-tip-k {
+  font-size: 9px;
+  color: var(--ink-muted);
+}
+
+.cy-tip-v {
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
+}
+
+.cy-tip-v.hi {
+  font-weight: 700;
+}
+
+.cy-tip-sub {
+  font-size: 9px;
+  color: var(--ink-muted);
+  opacity: 0.85;
+}
+
+/* Slim Interactive Bottom Account Summary Legend */
+.cy-legend {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 5px;
+  border-top: 1px solid var(--cy-sep);
+}
+
+.cy-leg-item {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 4px 6px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  color: inherit;
+  transition: background 0.14s ease, border-color 0.14s ease, opacity 0.16s ease;
+}
+
+.cy-leg-item:hover {
+  background: color-mix(in srgb, var(--ink-primary) 5%, transparent);
+}
+
+.cy-leg-item.is-focused {
+  background: color-mix(in srgb, var(--ink-primary) 6%, transparent);
+  border-color: var(--surface-border);
+}
+
+.cy-leg-item.is-dimmed {
+  opacity: 0.44;
+}
+
+.cy-leg-item.is-dimmed:hover {
+  opacity: 0.85;
+}
+
+.cy-leg-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cy-leg-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.cy-leg-email {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cy-leg-cols {
+  display: inline-grid;
+  grid-template-columns: auto auto auto;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.cy-leg-total {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.cy-leg-cache {
+  font-size: 10px;
+  color: var(--ink-muted);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.cy-leg-max {
+  font-size: 9.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--seg-track);
+  color: var(--ink-muted);
+  border: 1px solid color-mix(in srgb, var(--surface-border) 75%, transparent);
+  white-space: nowrap;
 }
 
 /* --- Collapsible Analytics Section --- */

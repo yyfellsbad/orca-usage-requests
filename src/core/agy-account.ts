@@ -962,18 +962,32 @@ function buildStatusFromBridge(
   return status
 }
 
-export async function getAgyAccountStatus(options: { probe?: boolean; agyPath?: string } = {}): Promise<AgyAccountStatus> {
+export async function getAgyAccountStatus(
+  options: { probe?: boolean; includeProcesses?: boolean; agyPath?: string } = {},
+): Promise<AgyAccountStatus> {
   const probeStart = Date.now() - 2000
   if (options.probe) {
     await fetchAgyQuota(options.agyPath).catch(() => null)
   }
 
-  const [orcaState, bridge] = await Promise.all([
-    listOrcaAgyAccounts().catch(() => null),
-    process.platform === 'win32' ? runPsBridge({ ORCA_AGY_ACTION: 'inspect' }) : Promise.resolve(null),
-  ])
+  const orcaState = await listOrcaAgyAccounts().catch(() => null)
+  const orcaHasAccounts = Boolean(orcaState?.available && orcaState.accounts.length > 0)
 
-  if (process.platform !== 'win32' && (!orcaState || !orcaState.available || orcaState.accounts.length === 0)) {
+  // Skip spawning PowerShell + C# Add-Type on routine status checks when Orca already manages
+  // all known accounts (unless caller explicitly requests live process inspection or legacy vault profiles exist).
+  let needBridge = process.platform === 'win32'
+  if (needBridge && orcaHasAccounts && !options.includeProcesses) {
+    const orcaEmails = new Set(orcaState!.accounts.map((a) => a.email))
+    const meta = loadProfileMeta()
+    const hasLegacyOnly = Object.keys(meta).some((email) => !orcaEmails.has(email))
+    if (!hasLegacyOnly) {
+      needBridge = false
+    }
+  }
+
+  const bridge = needBridge ? await runPsBridge({ ORCA_AGY_ACTION: 'inspect' }) : null
+
+  if (process.platform !== 'win32' && !orcaHasAccounts) {
     return {
       supported: false,
       activeCredPresent: Boolean(orcaState?.currentEmail),

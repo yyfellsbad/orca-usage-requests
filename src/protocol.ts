@@ -1,6 +1,6 @@
 export type PeriodPreset = 'today' | '7d' | '30d' | 'all'
 export type Currency = 'USD' | 'CNY'
-export type ThemeAccent = 'default' | 'sakura' | 'ocean' | 'violet' | 'amber' | 'matcha'
+export type ThemeAccent = 'default' | 'sakura' | 'ocean' | 'violet' | 'amber' | 'matcha' | 'rickmorty' | 'tomjerry' | 'brawlstars'
 export type StatusFilter = '' | 'failed' | 'retried'
 export type SplitDimension = 'model' | 'agent' | 'provider' | 'account' | 'modelAt'
 export type ChartMetric = 'tokens' | 'cost' | 'calls' | 'speed' | 'ttft'
@@ -77,6 +77,9 @@ export interface AgyProfileWeeklyUsage {
   input7d: number
   output7d: number
   cache7d: number
+  cacheRead7d?: number
+  cachePrompt7d?: number
+  cacheHitRate7d?: number | null
   calls7d: number
   cost7d: number
   /** Current 7-day quota cycle totals (from resetsAt - 7d .. now), when resetsAt is known & in the future */
@@ -84,6 +87,9 @@ export interface AgyProfileWeeklyUsage {
   cycleInput?: number
   cycleOutput?: number
   cycleCache?: number
+  cycleCacheRead?: number
+  cycleCachePrompt?: number
+  cycleCacheHitRate?: number | null
   cycleCalls?: number
   cycleCost?: number
   cycleStartAt?: number
@@ -142,11 +148,23 @@ export interface AgyPrepareLoginResult {
   message: string
 }
 
+export interface AgyWakeupPendingConfirm {
+  email: string
+  fromEmail: string | null
+  reason: 'unstarted' | 'expired' | 'external_reset_check'
+  createdAt: number
+  executeAt: number
+  dryRun?: boolean
+}
+
 export interface AgyWakeupState {
   enabled: boolean
   model: string
   inProgress: boolean
   nextScheduledAt: number | null
+  nextScheduledEmail?: string | null
+  nextScheduledCrossAccount?: boolean
+  pendingConfirmation?: AgyWakeupPendingConfirm | null
   lastAt: number | null
   lastEmail: string | null
   lastOk: boolean | null
@@ -428,6 +446,45 @@ export interface HeatmapResponse {
   days: HeatmapDay[]
 }
 
+export interface AgyCycleAnchor {
+  startAt: number
+  endAt: number
+  usedPercent?: number
+  remainingPercent?: number
+  observedAt: number
+}
+
+export interface AccountCycleEntry {
+  id: string
+  email: string
+  startAt: number
+  endAt: number
+  current: boolean
+  estimated: boolean
+  tokens: number
+  input: number
+  output: number
+  cache: number
+  calls: number
+  errors: number
+  cost: number
+  usedPercent?: number
+  remainingPercent?: number
+}
+
+export interface AccountCycleGroup {
+  email: string
+  totalTokens: number
+  totalCalls: number
+  totalCost: number
+  cycles: AccountCycleEntry[]
+}
+
+export interface AccountCyclesResponse {
+  accounts: AccountCycleGroup[]
+  updatedAt: number
+}
+
 export interface LedgerUpdatedEvent {
   todayCalls: number
   todayTokens: number
@@ -440,6 +497,7 @@ declare module 'orca' {
   interface PluginRequests {
     'ledger.query': { input: LedgerQuery; output: LedgerResponse }
     'ledger.heatmap': { input: HeatmapQuery; output: HeatmapResponse }
+    'ledger.accountCycles': { input: undefined; output: AccountCyclesResponse }
     'ledger.refresh': { input: { force?: boolean } | undefined; output: RefreshResult }
     'ledger.exportCsv': { input: LedgerQuery; output: CsvExportResult }
     'config.get': { input: undefined; output: PluginConfig }
@@ -461,6 +519,10 @@ declare module 'orca' {
     'quota.agy.wakeup': {
       input: { email?: string; stopProcesses?: boolean; force?: boolean } | undefined
       output: AgyWakeupResult
+    }
+    'quota.agy.wakeupRespond': {
+      input: { action: 'confirm' | 'snooze' | 'skip' | 'preview'; snoozeMinutes?: number; email?: string; seconds?: number }
+      output: AgyWakeupState & { notificationDelivered?: boolean; notificationError?: string }
     }
   }
   interface PluginPanelEvents {

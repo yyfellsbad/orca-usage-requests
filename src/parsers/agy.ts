@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import { forEachFileLine, forEachStringLine } from './line-reader.ts'
 import {
   agentDisplayName,
   hasNonZeroUsage,
@@ -218,8 +219,19 @@ function extractLastEmailFromLogFile(fullPath: string, size: number): string | n
   }
 }
 
+interface AuthLogFileCache {
+  mtimeMs: number
+  size: number
+  ts: number
+  email: string | null
+}
+
+const authLogFileCache = new Map<string, AuthLogFileCache>()
+
 /**
  * Builds a chronological auth-identity timeline from `<rootDir>/log/*.log`.
+ * Caches each `.log` file's extracted email by `(mtimeMs, size)` so incremental rescans
+ * only read newly appended or created logs in < 1ms.
  */
 export function readAgyRootAuthTimeline(rootDir: string): AgyAuthEvent[] {
   const logDir = path.join(rootDir, 'log')
@@ -232,9 +244,18 @@ export function readAgyRootAuthTimeline(rootDir: string): AgyAuthEvent[] {
       try {
         const st = fs.statSync(full)
         if (st.size === 0) continue
-        const email = extractLastEmailFromLogFile(full, st.size)
+        const prev = authLogFileCache.get(full)
+        let email: string | null
+        let ts: number
+        if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size) {
+          email = prev.email
+          ts = prev.ts
+        } else {
+          email = extractLastEmailFromLogFile(full, st.size)
+          ts = parseLogFilenameTs(d.name) || Math.round(st.mtimeMs)
+          authLogFileCache.set(full, { mtimeMs: st.mtimeMs, size: st.size, ts, email })
+        }
         if (!email) continue
-        const ts = parseLogFilenameTs(d.name) || Math.round(st.mtimeMs)
         events.push({ ts, email })
       } catch {
         // Skip unreadable log
@@ -245,6 +266,22 @@ export function readAgyRootAuthTimeline(rootDir: string): AgyAuthEvent[] {
   }
   events.sort((a, b) => a.ts - b.ts)
   return events
+}
+
+/** Stable compact signature for a root's auth timeline so we only re-attribute when identity changes. */
+export function agyAuthTimelineSignature(timeline: readonly AgyAuthEvent[]): string {
+  if (!timeline.length) return ''
+  const firstEmail = timeline[0].email
+  let single = true
+  for (let i = 1; i < timeline.length; i++) {
+    if (timeline[i].email !== firstEmail) {
+      single = false
+      break
+    }
+  }
+  if (single) return `1:${firstEmail}`
+  const last = timeline[timeline.length - 1]
+  return `${timeline.length}:${timeline[0].ts}:${last.ts}:${last.email}`
 }
 
 /**
@@ -364,37 +401,32 @@ function readAgyDbSteps(dbPath: string): Map<number, AgyStepMeta> {
   return result
 }
 
-/**
- * Parses an Antigravity CLI (`agy`) transcript JSONL file, optionally enriched with
- * `conversations/<id>.db` timing and model metadata.
- */
-export function parseAgyJsonl(
-  content: string,
+function createAgyLineCollector(
   filePath: string,
   stepMeta?: Map<number, AgyStepMeta>,
   authTimeline?: readonly AgyAuthEvent[],
-): ParsedCall[] {
+) {
   const calls: ParsedCall[] = []
   const logsDir = path.dirname(filePath)
   const convId = path.basename(path.dirname(path.dirname(logsDir))) || path.basename(filePath, '.jsonl')
 
-  const lines = content.split(/\r?\n/)
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim()
-    if (!line || !line.includes('"MODEL"')) continue
+  const onLine = (rawLine: string, i: number) => {
+    if (!rawLine || !rawLine.includes('"MODEL"')) return
+    const line = rawLine.trim()
+    if (!line) return
 
     let obj: AgyTranscriptLine
     try {
       obj = JSON.parse(line) as AgyTranscriptLine
     } catch {
-      continue
+      return
     }
 
-    if (obj.source !== 'MODEL') continue
-    if (obj.input_tokens == null && obj.output_tokens == null && !obj.error) continue
+    if (obj.source !== 'MODEL') return
+    if (obj.input_tokens == null && obj.output_tokens == null && !obj.error) return
 
     const ts = parseTimestampMs(obj.created_at)
-    if (ts <= 0) continue
+    if (ts <= 0) return
 
     const stepIdx = typeof obj.step_index === 'number' ? obj.step_index : i
     const meta = stepMeta?.get(stepIdx)
@@ -410,7 +442,7 @@ export function parseAgyJsonl(
     const canceled = obj.status === 'CANCELED' || obj.status === 'CANCELLED'
 
     if (!hasNonZeroUsage({ in: input, out: output, cache_read: cacheRead, cache_write: cacheWrite, failed })) {
-      continue
+      return
     }
 
     const ms = safeNum(obj.duration_ms) || safeNum(meta?.ms)
@@ -446,16 +478,32 @@ export function parseAgyJsonl(
     })
   }
 
+  return { calls, onLine }
+}
+
+/**
+ * Parses an Antigravity CLI (`agy`) transcript JSONL string, optionally enriched with
+ * `conversations/<id>.db` timing and model metadata.
+ */
+export function parseAgyJsonl(
+  content: string,
+  filePath: string,
+  stepMeta?: Map<number, AgyStepMeta>,
+  authTimeline?: readonly AgyAuthEvent[],
+): ParsedCall[] {
+  const { calls, onLine } = createAgyLineCollector(filePath, stepMeta, authTimeline)
+  forEachStringLine(content, onLine)
   return calls
 }
 
 export function readAgyFile(filePath: string, authTimeline?: readonly AgyAuthEvent[]): ParsedCall[] {
   try {
-    const content = fs.readFileSync(filePath, 'utf8')
     const dbPath = agyConversationDbPath(filePath)
     const meta = readAgyDbSteps(dbPath)
     const timeline = authTimeline ?? readAgyRootAuthTimeline(agyRootDirFromTranscript(filePath))
-    return parseAgyJsonl(content, filePath, meta, timeline)
+    const { calls, onLine } = createAgyLineCollector(filePath, meta, timeline)
+    forEachFileLine(filePath, onLine)
+    return calls
   } catch {
     return []
   }

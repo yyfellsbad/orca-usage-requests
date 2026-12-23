@@ -8,8 +8,11 @@ import type {
   AgyQuotaSnapshot,
   AgyWakeupState,
   PluginConfig,
+  SeriesPoint,
+  Totals,
 } from '../protocol.ts'
-import { fmtCompact, fmtCost, fmtExact } from './format.ts'
+import { cacheHitRate } from '../core/metrics.ts'
+import { fmtCompact, fmtCost, fmtDuration, fmtExact, fmtPct } from './format.ts'
 import { ICONS, svgIcon } from './icons.ts'
 
 export interface PendingProcessGuard {
@@ -28,6 +31,8 @@ export interface QuotaCardOptions {
   snapshot: AgyQuotaSnapshot | null
   accountStatus: AgyAccountStatus | null
   wakeupState: AgyWakeupState | null
+  totals?: Totals | null
+  series?: SeriesPoint[]
   config: PluginConfig
   loading: boolean
   accountBusy: string
@@ -42,6 +47,7 @@ export interface QuotaCardOptions {
   onToggle3p: () => void
   onToggleWakeup: () => void
   onTriggerWakeup: (email?: string, stopProcesses?: boolean) => void
+  onRespondWakeup?: (action: 'confirm' | 'snooze' | 'skip') => void
   onRefresh: () => void
   onSaveCurrent: () => void
   onSwitchAccount: (email: string, stopProcesses?: boolean) => void
@@ -141,8 +147,57 @@ function formatProfileQuotaTooltip(cache: AgyProfileQuotaCache, showUsed: boolea
   return lines.join('\n')
 }
 
+function resolveAccountCacheStats(u: AgyProfileWeeklyUsage): {
+  scope: 'cycle' | '7d'
+  rate: number | null
+  cacheRead: number
+  prompt: number
+} {
+  const hasCycle = u.cycleStartAt !== undefined && u.cycleTokens !== undefined
+  if (hasCycle) {
+    if (u.cycleCacheHitRate !== undefined) {
+      return {
+        scope: 'cycle',
+        rate: u.cycleCacheHitRate,
+        cacheRead: u.cycleCacheRead ?? u.cycleCache ?? 0,
+        prompt: u.cycleCachePrompt ?? (u.cycleInput || 0) + (u.cycleCache || 0),
+      }
+    }
+    const prompt = (u.cycleInput || 0) + (u.cycleCache || 0)
+    return {
+      scope: 'cycle',
+      rate: prompt > 0 ? (u.cycleCache || 0) / prompt : null,
+      cacheRead: u.cycleCache || 0,
+      prompt,
+    }
+  }
+  if (u.cacheHitRate7d !== undefined) {
+    return {
+      scope: '7d',
+      rate: u.cacheHitRate7d,
+      cacheRead: u.cacheRead7d ?? u.cache7d,
+      prompt: u.cachePrompt7d ?? u.input7d + u.cache7d,
+    }
+  }
+  const prompt7d = u.input7d + u.cache7d
+  return {
+    scope: '7d',
+    rate: prompt7d > 0 ? u.cache7d / prompt7d : null,
+    cacheRead: u.cache7d,
+    prompt: prompt7d,
+  }
+}
+
+function cacheTone(rate: number | null): 'ok' | 'warn' | 'bad' | 'muted' {
+  if (rate === null) return 'muted'
+  if (rate >= 0.85) return 'ok'
+  if (rate >= 0.6) return 'warn'
+  return 'bad'
+}
+
 function formatWeeklyUsageTooltip(u: AgyProfileWeeklyUsage, config: PluginConfig): string {
   const lines: string[] = []
+  const cStats = resolveAccountCacheStats(u)
   if (u.cycleStartAt !== undefined && u.cycleTokens !== undefined) {
     const startLabel = new Date(u.cycleStartAt).toLocaleString(undefined, {
       month: '2-digit',
@@ -155,13 +210,22 @@ function formatWeeklyUsageTooltip(u: AgyProfileWeeklyUsage, config: PluginConfig
     lines.push(
       `• 输入 ${fmtCompact(u.cycleInput || 0)} · 输出 ${fmtCompact(u.cycleOutput || 0)} · 缓存 ${fmtCompact(u.cycleCache || 0)}`,
     )
+    if (cStats.rate !== null && cStats.prompt > 0) {
+      lines.push(
+        `• 周期缓存命中：${fmtPct(cStats.rate)}（读取 ${fmtCompact(cStats.cacheRead)} / Prompt ${fmtCompact(cStats.prompt)}）`,
+      )
+    } else {
+      lines.push('• 周期缓存命中：暂无记录')
+    }
     lines.push(
       `• ${fmtExact(u.cycleCalls || 0)} 次请求${u.cycleCost && u.cycleCost > 0 ? ` · 估算 ${fmtCost(u.cycleCost, config, true)}` : ''}`,
     )
-    lines.push(`滚动近 7 天：${fmtCompact(u.tokens7d)}（${fmtExact(u.calls7d)} 次）`)
+    const rate7dPart = u.cacheHitRate7d != null ? ` · 命中 ${fmtPct(u.cacheHitRate7d)}` : ''
+    lines.push(`滚动近 7 天：${fmtCompact(u.tokens7d)}（${fmtExact(u.calls7d)} 次${rate7dPart}）`)
   } else {
     lines.push(`本 7d 周期：未开始计时`)
-    lines.push(`滚动近 7 天：${fmtCompact(u.tokens7d)}（${fmtExact(u.calls7d)} 次）`)
+    const rate7dPart = cStats.rate !== null ? ` · 命中 ${fmtPct(cStats.rate)}` : ''
+    lines.push(`滚动近 7 天：${fmtCompact(u.tokens7d)}（${fmtExact(u.calls7d)} 次${rate7dPart}）`)
   }
   return lines.join('\n')
 }
@@ -230,6 +294,9 @@ function buildConcentricRingGauge(
   showUsed: boolean,
 ): HTMLElement {
   const wrap = el('div', 'qring-wrap')
+  const portalCore = el('span', 'qring-portal-core')
+  portalCore.setAttribute('aria-hidden', 'true')
+  wrap.append(portalCore)
   const svg = svgEl('svg', { viewBox: '0 0 76 76', class: 'qring-svg', 'aria-hidden': 'true' })
   const defs = svgEl('defs')
   svg.append(defs)
@@ -284,6 +351,212 @@ function buildConcentricRingGauge(
 
   wrap.append(svg)
   return wrap
+}
+
+function buildMiniDonutGauge(ratio: number | null): HTMLElement {
+  const wrap = el('div', 'qperf-gauge')
+  const svg = svgEl('svg', { viewBox: '0 0 48 48', class: 'qperf-svg', 'aria-hidden': 'true' })
+  const defs = svgEl('defs')
+  const gid = `qring-g-${++ringGradSeq}`
+  const grad = svgEl('linearGradient', { id: gid, x1: '0%', y1: '0%', x2: '100%', y2: '100%' })
+  grad.append(svgEl('stop', { offset: '0%', 'stop-color': 'var(--ring-outer-from, #34d399)' }))
+  grad.append(svgEl('stop', { offset: '100%', 'stop-color': 'var(--ring-outer-to, #10b981)' }))
+  defs.append(grad)
+  svg.append(defs)
+
+  const r = 17.5
+  const sw = 5.4
+  svg.append(
+    svgEl('circle', {
+      cx: 24,
+      cy: 24,
+      r,
+      fill: 'none',
+      class: 'qring-track',
+      'stroke-width': sw,
+    }),
+  )
+
+  const pct = ratio !== null ? Math.max(0, Math.min(1, ratio)) : 0
+  const circ = 2 * Math.PI * r
+  const dash = pct <= 0 ? 0 : Math.max(0.02, pct) * circ
+  const arc = svgEl('circle', {
+    cx: 24,
+    cy: 24,
+    r,
+    fill: 'none',
+    stroke: `url(#${gid})`,
+    'stroke-width': sw,
+    'stroke-linecap': 'round',
+    'stroke-dasharray': `${circ.toFixed(2)} ${circ.toFixed(2)}`,
+    'stroke-dashoffset': (circ - dash).toFixed(2),
+    transform: 'rotate(-90 24 24)',
+    class: 'qring-arc tone-ok',
+  })
+  if (pct <= 0) arc.setAttribute('opacity', '0')
+  svg.append(arc)
+  wrap.append(svg)
+  return wrap
+}
+
+function buildSpeedArcGauge(tps: number): HTMLElement {
+  const wrap = el('div', 'qperf-gauge')
+  const svg = svgEl('svg', { viewBox: '0 0 48 48', class: 'qperf-svg', 'aria-hidden': 'true' })
+  const defs = svgEl('defs')
+  const gid = `qring-g-${++ringGradSeq}`
+  const grad = svgEl('linearGradient', { id: gid, x1: '0%', y1: '100%', x2: '100%', y2: '0%' })
+  grad.append(svgEl('stop', { offset: '0%', 'stop-color': 'var(--kpi-c-speed, #f59e0b)' }))
+  grad.append(svgEl('stop', { offset: '55%', 'stop-color': 'var(--ring-inner-from, #60a5fa)' }))
+  grad.append(svgEl('stop', { offset: '100%', 'stop-color': 'var(--ring-outer-from, #34d399)' }))
+  defs.append(grad)
+  svg.append(defs)
+
+  // 240° speedometer arc from 150° to 390° (gap at bottom)
+  const r = 17.5
+  const sw = 5.4
+  const circ = 2 * Math.PI * r
+  const arcSpan = circ * (240 / 360)
+  const gapSpan = circ - arcSpan
+
+  svg.append(
+    svgEl('circle', {
+      cx: 24,
+      cy: 25,
+      r,
+      fill: 'none',
+      class: 'qring-track',
+      'stroke-width': sw,
+      'stroke-linecap': 'round',
+      'stroke-dasharray': `${arcSpan.toFixed(2)} ${gapSpan.toFixed(2)}`,
+      transform: 'rotate(150 24 25)',
+    }),
+  )
+
+  // Adaptive scale ceiling: 250 baseline, rounds up in steps of 50 for faster models
+  const scaleMax = tps > 200 ? Math.ceil((tps * 1.25) / 50) * 50 : 250
+  const frac = tps > 0 ? Math.max(0.06, Math.min(1, tps / scaleMax)) : 0
+  const fillLen = arcSpan * frac
+
+  const active = svgEl('circle', {
+    cx: 24,
+    cy: 25,
+    r,
+    fill: 'none',
+    stroke: `url(#${gid})`,
+    'stroke-width': sw,
+    'stroke-linecap': 'round',
+    'stroke-dasharray': `${fillLen.toFixed(2)} ${(circ - fillLen).toFixed(2)}`,
+    transform: 'rotate(150 24 25)',
+    class: 'qring-arc tone-ok',
+  })
+  if (tps <= 0) active.setAttribute('opacity', '0')
+  svg.append(active)
+
+  // Subtle indicator dot at active arc tip
+  if (tps > 0) {
+    const angleDeg = 150 + 240 * frac
+    const rad = (angleDeg * Math.PI) / 180
+    const dx = 24 + r * Math.cos(rad)
+    const dy = 25 + r * Math.sin(rad)
+    svg.append(
+      svgEl('circle', {
+        cx: dx.toFixed(2),
+        cy: dy.toFixed(2),
+        r: 2.3,
+        class: 'qperf-tip-dot',
+      }),
+    )
+  }
+
+  wrap.append(svg)
+  return wrap
+}
+
+function buildSpeedSparkline(series?: SeriesPoint[]): SVGSVGElement | null {
+  if (!series || series.length < 2) return null
+  const vals = series.map((s) => s.tps).filter((v) => v > 0)
+  if (vals.length < 2) return null
+  const recent = vals.slice(-14)
+  const min = Math.min(...recent)
+  const max = Math.max(...recent)
+  const span = Math.max(1, max - min)
+  const w = 44
+  const h = 14
+  const pad = 2
+  const pts = recent.map((v, i) => {
+    const x = pad + (i / (recent.length - 1)) * (w - pad * 2)
+    const y = h - pad - ((v - min) / span) * (h - pad * 2)
+    return `${x.toFixed(1)},${y.toFixed(1)}`
+  })
+  const svg = svgEl('svg', { viewBox: `0 0 ${w} ${h}`, class: 'qperf-spark', 'aria-hidden': 'true' })
+  svg.append(
+    svgEl('polyline', {
+      points: pts.join(' '),
+      fill: 'none',
+      stroke: 'currentColor',
+      'stroke-width': 1.4,
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+    }),
+  )
+  return svg
+}
+
+function buildPerfChartsRow(totals: Totals | null | undefined, series?: SeriesPoint[]): HTMLElement | null {
+  if (!totals) return null
+  const grid = el('div', 'qperf-grid')
+
+  // 1. Cache Hit Rate Donut Chart Card
+  const hit = cacheHitRate(totals)
+  const fullPrompt = totals.input + totals.cache_read + totals.cache_write
+  const cacheCard = el('div', 'qperf-card qperf-cache')
+  cacheCard.title =
+    hit !== null
+      ? `缓存命中率 ${fmtPct(hit)}\n缓存读取 ${fmtExact(totals.cache_read)} / 完整 Prompt ${fmtExact(fullPrompt)}`
+      : '暂无缓存统计'
+  const cacheInfo = el('div', 'qperf-info')
+  cacheInfo.append(
+    el('div', 'qperf-label', '缓存命中'),
+    el('div', 'qperf-val-row num', fmtPct(hit)),
+    el(
+      'div',
+      'qperf-sub num',
+      hit !== null && fullPrompt > 0 ? `${fmtCompact(totals.cache_read)} / ${fmtCompact(fullPrompt)}` : '暂无缓存',
+    ),
+  )
+  cacheCard.append(buildMiniDonutGauge(hit), cacheInfo)
+
+  // 2. Output Speed Gauge + Sparkline Card
+  const tpsNum = totals.median_tps > 0 ? totals.median_tps : totals.median_floor_tps
+  const rawSpeed =
+    totals.median_tps > 0
+      ? Math.round(totals.median_tps).toString()
+      : totals.median_floor_tps > 0
+        ? `≥${Math.round(totals.median_floor_tps)}`
+        : '—'
+  const avgTtft = totals.timed > 0 ? totals.ttft_ms / totals.timed : 0
+
+  const speedCard = el('div', 'qperf-card qperf-speed')
+  speedCard.title = `流式响应首字后中位输出速度${avgTtft > 0 ? `\n均首字 ${fmtDuration(avgTtft)}（${fmtExact(totals.timed)} 条计时）` : ''}`
+  const speedInfo = el('div', 'qperf-info')
+  const speedHead = el('div', 'qperf-head')
+  speedHead.append(el('span', 'qperf-label', '输出速度'))
+  const spark = buildSpeedSparkline(series)
+  if (spark) speedHead.append(spark)
+
+  const speedValRow = el('div', 'qperf-val-row num')
+  speedValRow.append(el('span', 'qperf-val', rawSpeed))
+  if (tpsNum > 0) speedValRow.append(el('span', 'qperf-unit', 'tok/s'))
+
+  speedInfo.append(
+    speedHead,
+    speedValRow,
+    el('div', 'qperf-sub num', avgTtft > 0 ? `首字 ${fmtDuration(avgTtft)}` : '暂无 TTFT'),
+  )
+  speedCard.append(buildSpeedArcGauge(tpsNum), speedInfo)
+
+  grid.append(cacheCard, speedCard)
+  return grid
 }
 
 function toneForBucket(b: { usedPercent: number }): 'ok' | 'warn' | 'bad' {
@@ -439,6 +712,8 @@ function buildAccountSection(opts: QuotaCardOptions): HTMLElement | null {
       if (p.weeklyUsage) {
         const u = p.weeklyUsage
         const hasCycle = u.cycleStartAt !== undefined && u.cycleTokens !== undefined
+        const cStats = resolveAccountCacheStats(u)
+        const tone = cacheTone(cStats.rate)
         const usageRow = el('div', 'acct-chip-usage num')
         const uLeft = el('span', 'acct-u-main')
         const tokVal = hasCycle ? u.cycleTokens! : 0
@@ -446,13 +721,23 @@ function buildAccountSection(opts: QuotaCardOptions): HTMLElement | null {
           el('span', 'acct-u-lbl', '本周期'),
           el('span', 'acct-u-val', tokVal > 0 ? `${fmtCompact(tokVal)} tok` : '0 tok'),
         )
+        if (hasCycle && cStats.rate !== null) {
+          uLeft.append(
+            el('span', 'acct-u-dot', '·'),
+            el('span', 'acct-u-lbl', '命中'),
+            el('span', `acct-c-val tone-${tone}`, fmtPct(cStats.rate)),
+          )
+        }
         const uRight = el('span', 'acct-u-sub')
         if (hasCycle) {
           const calls = u.cycleCalls || 0
           const costPart = u.cycleCost && u.cycleCost > 0 ? ` · ${fmtCost(u.cycleCost, opts.config, true)}` : ''
           uRight.textContent = calls > 0 ? `${fmtCompact(calls)} 次${costPart}` : '本周期无记录'
+        } else if (u.tokens7d > 0) {
+          const ratePart = cStats.rate !== null ? ` · 命中 ${fmtPct(cStats.rate)}` : ''
+          uRight.textContent = `近7天 ${fmtCompact(u.tokens7d)}${ratePart}`
         } else {
-          uRight.textContent = u.tokens7d > 0 ? `近7天 ${fmtCompact(u.tokens7d)}` : '未开启周期'
+          uRight.textContent = '未开启周期'
         }
         usageRow.append(uLeft, uRight)
         btn.append(usageRow)
@@ -598,6 +883,7 @@ export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
     onToggle3p,
     onToggleWakeup,
     onTriggerWakeup,
+    onRespondWakeup,
     onRefresh,
   } = opts
   const card = el('div', 'section-card quota-card')
@@ -638,12 +924,15 @@ export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
     wakeToggle.append(wakeDot, el('span', '', '自动叫醒'))
     const wakeTip: string[] = [
       wakeEnabled
-        ? '7d 自动叫醒已开启：当前账号 Gemini 7d 重置后将自动发 1 条极简指令开启下一周期'
-        : '点击开启 7d 自动叫醒：当前账号 Gemini 7d 重置后自动发 1 条极简指令开启下一周期',
+        ? '7d 自动叫醒已开启：支持当前账号与 Orca 联动账号到期单向切号唤醒（唤醒后停留不切回，全局自动切号冷却 4h，兼容外部提前重置）'
+        : '点击开启 7d 自动叫醒：支持当前账号与 Orca 联动账号到期单向自动唤醒（低频防风控，兼容外部提前重置）',
     ]
-    if (wakeupState?.model) wakeTip.push(`唤醒模型：${wakeupState.model}（effort: none）`)
+    if (wakeupState?.model) wakeTip.push(`唤醒模型：${wakeupState.model}`)
     if (wakeEnabled && wakeupState?.nextScheduledAt) {
-      wakeTip.push(`下次计划检测：${new Date(wakeupState.nextScheduledAt).toLocaleString()}`)
+      const who = wakeupState.nextScheduledEmail
+        ? `（${wakeupState.nextScheduledEmail.split('@')[0]}${wakeupState.nextScheduledCrossAccount ? ' · 单向切号' : ''}）`
+        : ''
+      wakeTip.push(`下次计划唤醒：${new Date(wakeupState.nextScheduledAt).toLocaleString()}${who}`)
     }
     if (wakeupState?.lastMessage) wakeTip.push(`上次记录：${wakeupState.lastMessage}`)
     wakeToggle.title = wakeTip.join('\n')
@@ -689,9 +978,77 @@ export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
   head.append(toggle, right)
   card.append(head)
 
-  if (!isOpen) return card
+  const pendingConfirm = wakeupState?.pendingConfirmation || null
+  const buildConfirmBanner = (): HTMLElement | null => {
+    if (!pendingConfirm) return null
+    const box = el('div', 'wakeup-confirm-card')
+    box.setAttribute('role', 'alert')
+
+    const top = el('div', 'wakeup-confirm-head')
+    const titleWrap = el('div', 'wakeup-confirm-title')
+    titleWrap.append(el('i', 'wakeup-ind warn-pulse'))
+    const shortTarget = pendingConfirm.email.split('@')[0]
+    const reasonText = pendingConfirm.dryRun
+      ? '【通知演练 · 不真实切号】即将单向切至'
+      : pendingConfirm.reason === 'external_reset_check'
+        ? '检测到外部提前重置 · 即将单向切至'
+        : '7d 周期已重置 · 即将单向切至'
+    titleWrap.append(el('strong', '', `${reasonText} ${shortTarget} 唤醒`))
+
+    const secSpan = el('span', 'wakeup-confirm-cd num')
+    const updateCountdown = () => {
+      const rem = Math.max(0, Math.ceil((pendingConfirm.executeAt - Date.now()) / 1000))
+      secSpan.textContent = `${rem}s`
+      return rem
+    }
+    updateCountdown()
+    const timerId = window.setInterval(() => {
+      if (!box.isConnected || updateCountdown() <= 0) {
+        window.clearInterval(timerId)
+      }
+    }, 1000)
+
+    top.append(titleWrap, secSpan)
+
+    const desc = el(
+      'div',
+      'wakeup-confirm-desc',
+      '若你正准备运行任务可先推迟；若当前无运行中对话且无人取消，倒计时结束后将自动单向切号唤醒（唤醒后停留不切回）。',
+    )
+
+    const acts = el('div', 'wakeup-confirm-actions')
+    const btnNow = el('button', 'btn-mini primary', '立即切号唤醒')
+    btnNow.type = 'button'
+    btnNow.onclick = () => onRespondWakeup?.('confirm')
+
+    const btnSnooze = el('button', 'btn-mini', '推迟 15 分钟')
+    btnSnooze.type = 'button'
+    btnSnooze.onclick = () => onRespondWakeup?.('snooze')
+
+    const btnSkip = el('button', 'btn-mini ghost', '本次跳过')
+    btnSkip.type = 'button'
+    btnSkip.onclick = () => onRespondWakeup?.('skip')
+
+    acts.append(btnNow, btnSnooze, btnSkip)
+    box.append(top, desc, acts)
+    return box
+  }
+
+  if (!isOpen) {
+    const banner = buildConfirmBanner()
+    if (banner) {
+      const wrap = el('div', 'section-body quota-body')
+      wrap.append(banner)
+      card.append(wrap)
+    }
+    return card
+  }
 
   const body = el('div', 'section-body quota-body')
+
+  // High-priority pre-switch confirmation banner (60s grace countdown before auto cross-account switch)
+  const confirmBanner = buildConfirmBanner()
+  if (confirmBanner) body.append(confirmBanner)
 
   // Integrated Antigravity Account Switcher & Process Guard
   const acctSection = buildAccountSection(opts)
@@ -701,6 +1058,8 @@ export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
     const sk = el('div', 'skeleton')
     sk.style.height = '44px'
     body.append(sk)
+    const perfRow = buildPerfChartsRow(opts.totals, opts.series)
+    if (perfRow) body.append(perfRow)
     card.append(body)
     return card
   }
@@ -713,6 +1072,8 @@ export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
     retry.onclick = onRefresh
     errRow.append(retry)
     body.append(errRow)
+    const perfRow = buildPerfChartsRow(opts.totals, opts.series)
+    if (perfRow) body.append(perfRow)
     card.append(body)
     return card
   }
@@ -721,6 +1082,8 @@ export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
     const empty = el('div', 'quota-err')
     empty.append(el('span', 'faint', '暂未获取反重力额度，点击右上角刷新查询'))
     body.append(empty)
+    const perfRow = buildPerfChartsRow(opts.totals, opts.series)
+    if (perfRow) body.append(perfRow)
     card.append(body)
     return card
   }
@@ -747,7 +1110,10 @@ export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
         ? 'warn'
         : 'ok'
 
-    const gBox = el('div', `quota-group qring-card tone-${worstTone}`)
+    const gBox = el(
+      'div',
+      `quota-group qring-card tone-${worstTone}${isThirdPartyGroup(g) ? ' is-3p' : ' is-gemini'}`,
+    )
     if (g.description) gBox.title = g.description
 
     const gauge = buildConcentricRingGauge(outerBucket, innerBucket, showUsed)
@@ -802,6 +1168,9 @@ export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
 
   body.append(grid)
 
+  const perfRow = buildPerfChartsRow(opts.totals, opts.series)
+  if (perfRow) body.append(perfRow)
+
   // Compact 7d Auto Wake-up status bar (shown when enabled, due, in progress, or last run failed)
   if (wakeEnabled || activeWakeDue || wakeBusy || wakeupState?.lastOk === false) {
     const bar = el(
@@ -820,14 +1189,27 @@ export function buildQuotaCard(opts: QuotaCardOptions): HTMLElement {
     } else if (wakeupState?.lastOk === false && wakeupState.lastMessage) {
       label = wakeupState.lastMessage
     } else if (wakeEnabled && wakeupState?.nextScheduledAt) {
-      label = `7d 自动叫醒已开启 · 将于 ${formatShortTime(wakeupState.nextScheduledAt)} 自动开启下周期`
+      const targetShort = wakeupState.nextScheduledEmail ? wakeupState.nextScheduledEmail.split('@')[0] : ''
+      if (wakeupState.nextScheduledCrossAccount && targetShort) {
+        label = `7d 自动叫醒 · ${formatShortTime(wakeupState.nextScheduledAt)} 单向切至 ${targetShort} 唤醒`
+      } else {
+        label = `7d 自动叫醒已开启 · 将于 ${formatShortTime(wakeupState.nextScheduledAt)} 自动开启下周期`
+      }
     } else {
-      label = '7d 自动叫醒已开启 · 监测当前账号重置时间'
+      label = '7d 自动叫醒已开启 · 监测所有联动账号重置时间'
     }
     const textSpan = el('span', 'wakeup-text num', label)
-    if (wakeupState?.lastMessage) {
-      textSpan.title = `${wakeupState.lastMessage}${wakeupState.lastAt ? `（${new Date(wakeupState.lastAt).toLocaleString()}）` : ''}`
+    const barTips: string[] = []
+    if (wakeupState?.nextScheduledAt) {
+      const who = wakeupState.nextScheduledEmail || '当前账号'
+      barTips.push(
+        `下次计划：${new Date(wakeupState.nextScheduledAt).toLocaleString()} · ${who}${wakeupState.nextScheduledCrossAccount ? '（到期单向切号唤醒，不来回切回；全局自动切号冷却 4h，空闲时执行）' : ''}`,
+      )
     }
+    if (wakeupState?.lastMessage) {
+      barTips.push(`上次记录：${wakeupState.lastMessage}${wakeupState.lastAt ? `（${new Date(wakeupState.lastAt).toLocaleString()}）` : ''}`)
+    }
+    if (barTips.length) textSpan.title = barTips.join('\n')
     left.append(textSpan)
 
     const act = el('button', `quota-mode-btn${activeWakeDue ? ' highlight' : ''}`, wakeBusy ? '唤醒中…' : '立即唤醒')

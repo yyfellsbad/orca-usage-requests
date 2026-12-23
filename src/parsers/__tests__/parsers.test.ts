@@ -295,7 +295,7 @@ describe('Local agent session parsers', () => {
       assert.equal(res.calls[0].cache_read, 76000)
       assert.equal(res.calls[0].out, 750)
 
-      // Adding root auth log attributes the call to that account email
+      // Adding root auth log re-attributes in-memory WITHOUT re-parsing the transcript
       const rootLogDir = path.join(tmpHome, 'AppData', 'Roaming', 'orca', 'agy-sessions', 'a1b2c3d4e5f60718', 'log')
       fs.mkdirSync(rootLogDir, { recursive: true })
       fs.writeFileSync(
@@ -304,7 +304,31 @@ describe('Local agent session parsers', () => {
         'utf8',
       )
       const attributed = scanner.scan({ homeDir: tmpHome, scanWsl: false })
+      assert.equal(attributed.filesScanned, 0)
+      assert.equal(attributed.filesCached, 1)
+      assert.equal(attributed.changed, true)
       assert.equal(attributed.calls[0].account, 'alpha@example.com')
+
+      // Subsequent unchanged scan returns fast 0-change result
+      const unchanged = scanner.scan({ homeDir: tmpHome, scanWsl: false })
+      assert.equal(unchanged.changed, false)
+      assert.equal(unchanged.filesScanned, 0)
+
+      // Disk cache restores parsed index across fresh scanner instances
+      const cacheFile = path.join(tmpHome, 'index.json.gz')
+      const s1 = new LocalLogScanner({ cacheFilePath: cacheFile })
+      const first = s1.scan({ homeDir: tmpHome, scanWsl: false })
+      assert.equal(first.filesScanned, 1)
+      s1.flushDiskCacheSync()
+      s1.dispose()
+
+      const s2 = new LocalLogScanner({ cacheFilePath: cacheFile })
+      const second = s2.scan({ homeDir: tmpHome, scanWsl: false })
+      assert.equal(second.filesScanned, 0)
+      assert.equal(second.filesCached, 1)
+      assert.equal(second.calls.length, 1)
+      assert.equal(second.calls[0].account, 'alpha@example.com')
+      s2.dispose()
 
       // Multi-account timeline resolves chronologically
       const tl = [

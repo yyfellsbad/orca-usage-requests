@@ -1,9 +1,11 @@
 import { assert, describe, test } from 'orca/testing'
 import {
+  detectExternalWeeklyReset,
   isTransientAgyNetworkError,
   needsWeeklyWakeup,
   parseAgyErrorStdout,
   parseAgyUsageStdout,
+  planNextWeeklyWakeup,
   profileNeedsWeeklyWakeup,
   statusBarQuotaText,
   statusBarQuotaTone,
@@ -224,5 +226,186 @@ describe('Antigravity CLI quota parser', () => {
     assert.equal(expiredCheck.needed, true)
     assert.equal(expiredCheck.reason, 'expired')
     assert.equal(profileNeedsWeeklyWakeup(toProfileQuotaCache(expiredReading!, now), now), true)
+  })
+
+  test('detectExternalWeeklyReset identifies unexpected early mid-week resets', () => {
+    const now = Date.parse('2026-12-23T06:00:00Z')
+    const ticking = parseAgyUsageStdout(
+      JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [
+                  { id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.62, reset_time: '2026-12-27T02:55:00Z' },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    )
+    const freshUnstarted = parseAgyUsageStdout(
+      JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [{ id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 1 }],
+              },
+            ],
+          },
+        },
+      }),
+    )
+
+    // Mid-week jump from 62% ticking to 100% unstarted -> external reset detected
+    assert.equal(detectExternalWeeklyReset(ticking, freshUnstarted, now), true)
+    // Already unstarted -> unstarted is NOT a new external reset
+    assert.equal(detectExternalWeeklyReset(freshUnstarted, freshUnstarted, now), false)
+    // Still ticking -> false
+    assert.equal(detectExternalWeeklyReset(ticking, ticking, now), false)
+  })
+
+  test('planNextWeeklyWakeup picks earliest Orca-managed account and enforces low-frequency switch cooldowns', () => {
+    const now = Date.parse('2026-12-20T05:00:00Z')
+    const activeReset = Date.parse('2026-12-27T02:55:00Z')
+    const otherReset = Date.parse('2026-12-20T15:35:00Z')
+
+    const activeReading = parseAgyUsageStdout(
+      JSON.stringify({
+        status: 'SUCCESS',
+        command: {
+          name: 'usage',
+          data: {
+            groups: [
+              {
+                name: 'Gemini Models',
+                buckets: [
+                  { id: 'gemini-weekly', name: 'Weekly', window: 'weekly', remaining_fraction: 0.92, reset_time: new Date(activeReset).toISOString() },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    )
+
+    const otherQuota = {
+      buckets: [
+        {
+          id: 'gemini-weekly',
+          group: 'Gemini Models',
+          window: 'weekly',
+          remainingPercent: 3,
+          usedPercent: 97,
+          resetsAt: otherReset,
+        },
+      ],
+      updatedAt: now - 3600_000,
+    }
+
+    // 1. Picks inactive Orca-managed account resetting sooner (otherReset + 90s)
+    const plan1 = planNextWeeklyWakeup({
+      now,
+      activeEmail: 'a@example.com',
+      activeReading,
+      profiles: [
+        { email: 'a@example.com', hasVaultCred: true, orcaManaged: true },
+        { email: 'b@example.com', hasVaultCred: true, orcaManaged: true, lastQuota: otherQuota },
+        { email: 'c@example.com', hasVaultCred: true, orcaManaged: false, lastQuota: { buckets: [{ id: 'gemini-weekly', group: 'Gemini Models', window: 'weekly', remainingPercent: 100, usedPercent: 0, resetsAt: null }], updatedAt: now } },
+      ],
+      accountQuotas: { 'b@example.com': otherQuota },
+      attemptByEmail: {},
+      lastAutoSwitchAt: 0,
+    })
+    assert.ok(plan1)
+    assert.equal(plan1.email, 'b@example.com')
+    assert.equal(plan1.isCrossAccount, true)
+    assert.equal(plan1.dueNow, false)
+    assert.equal(plan1.runAt, otherReset + 90_000)
+
+    // 2. After otherReset + 90s passes, becomes dueNow=true (one-way switch)
+    const planDue = planNextWeeklyWakeup({
+      now: otherReset + 95_000,
+      activeEmail: 'a@example.com',
+      activeReading,
+      profiles: [
+        { email: 'a@example.com', hasVaultCred: true, orcaManaged: true },
+        { email: 'b@example.com', hasVaultCred: true, orcaManaged: true, lastQuota: otherQuota },
+      ],
+      accountQuotas: { 'b@example.com': otherQuota },
+      attemptByEmail: {},
+      lastAutoSwitchAt: 0,
+    })
+    assert.ok(planDue)
+    assert.equal(planDue.email, 'b@example.com')
+    assert.equal(planDue.dueNow, true)
+    assert.equal(planDue.reason, 'expired')
+
+    // 3. Respects 4h global auto-switch cooldown (blocks rapid repeated switching)
+    const recentSwitchAt = otherReset + 30_000
+    const planCooled = planNextWeeklyWakeup({
+      now: otherReset + 95_000,
+      activeEmail: 'a@example.com',
+      activeReading,
+      profiles: [
+        { email: 'a@example.com', hasVaultCred: true, orcaManaged: true },
+        { email: 'b@example.com', hasVaultCred: true, orcaManaged: true, lastQuota: otherQuota },
+      ],
+      accountQuotas: { 'b@example.com': otherQuota },
+      attemptByEmail: {},
+      lastAutoSwitchAt: recentSwitchAt,
+    })
+    assert.ok(planCooled)
+    assert.equal(planCooled.email, 'b@example.com')
+    assert.equal(planCooled.dueNow, false)
+    assert.equal(planCooled.runAt, recentSwitchAt + 4 * 60 * 60 * 1000)
+
+    // 4. External reset check queues inactive Orca-managed account once idle & cooled down
+    const planExt = planNextWeeklyWakeup({
+      now,
+      activeEmail: 'a@example.com',
+      activeReading,
+      profiles: [
+        { email: 'a@example.com', hasVaultCred: true, orcaManaged: true },
+        { email: 'b@example.com', hasVaultCred: true, orcaManaged: true, lastQuota: otherQuota },
+      ],
+      accountQuotas: { 'b@example.com': otherQuota },
+      attemptByEmail: {},
+      lastAutoSwitchAt: 0,
+      pendingExternalCheckEmails: ['b@example.com'],
+    })
+    assert.ok(planExt)
+    assert.equal(planExt.email, 'b@example.com')
+    assert.equal(planExt.isCrossAccount, true)
+    assert.equal(planExt.dueNow, true)
+    assert.equal(planExt.reason, 'external_reset_check')
+
+    // 5. Respects user snooze window (15m deferral when user is about to run a task)
+    const snoozeUntil = otherReset + 95_000 + 15 * 60_000
+    const planSnoozed = planNextWeeklyWakeup({
+      now: otherReset + 95_000,
+      activeEmail: 'a@example.com',
+      activeReading,
+      profiles: [
+        { email: 'a@example.com', hasVaultCred: true, orcaManaged: true },
+        { email: 'b@example.com', hasVaultCred: true, orcaManaged: true, lastQuota: otherQuota },
+      ],
+      accountQuotas: { 'b@example.com': otherQuota },
+      attemptByEmail: {},
+      snoozeUntilByEmail: { 'b@example.com': snoozeUntil },
+      lastAutoSwitchAt: 0,
+    })
+    assert.ok(planSnoozed)
+    assert.equal(planSnoozed.email, 'b@example.com')
+    assert.equal(planSnoozed.dueNow, false)
+    assert.equal(planSnoozed.runAt, snoozeUntil)
   })
 })

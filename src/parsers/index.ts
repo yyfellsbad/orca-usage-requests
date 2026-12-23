@@ -1,12 +1,17 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import zlib from 'node:zlib'
+import { execFile, execFileSync } from 'node:child_process'
+import { priceCall } from '../core/pricing.ts'
+import type { UsageRecord } from '../protocol.ts'
 import {
+  agyAuthTimelineSignature,
   agyConversationDbPath,
   agyRootDirFromTranscript,
   readAgyFile,
   readAgyRootAuthTimeline,
+  resolveAgyAccountAt,
   type AgyAuthEvent,
 } from './agy.ts'
 import { readClaudeFile } from './claude.ts'
@@ -16,6 +21,13 @@ import { readOpenCodeFile } from './opencode.ts'
 import { readPiFile } from './pi.ts'
 import type { DiscoveredFile, ParsedCall } from './types.ts'
 
+const DISK_CACHE_VERSION = 2
+
+export interface ScannerOptions {
+  /** Optional path to a gzipped JSON index file for instant cold-start reloads. */
+  cacheFilePath?: string
+}
+
 export interface ScanOptions {
   homeDir?: string
   scanWsl?: boolean
@@ -24,7 +36,10 @@ export interface ScanOptions {
 }
 
 export interface ScanResult {
-  calls: ParsedCall[]
+  /** Priced usage records sorted newest-first (also compatible with ParsedCall). */
+  calls: UsageRecord[]
+  /** True when at least one file was parsed, re-attributed, or pruned since the previous scan. */
+  changed: boolean
   filesScanned: number
   filesCached: number
   durationMs: number
@@ -32,10 +47,39 @@ export interface ScanResult {
 }
 
 interface CacheEntry {
+  agent: string
   mtimeMs: number
   size: number
   extraFingerprint: string
-  calls: ParsedCall[]
+  authSig?: string
+  records: UsageRecord[]
+}
+
+interface DiskCachePayload {
+  v: number
+  entries: Record<
+    string,
+    {
+      a: string
+      m: number
+      s: number
+      e: string
+      u?: string
+      r: Omit<UsageRecord, 'sourceFile'>[]
+    }
+  >
+}
+
+export function defaultScannerCachePath(): string {
+  if (process.platform === 'win32') {
+    const base = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local')
+    return path.join(base, 'orca-usage-requests', 'index-v2.json.gz')
+  }
+  if (process.platform === 'darwin') {
+    return path.join(os.homedir(), 'Library', 'Caches', 'orca-usage-requests', 'index-v2.json.gz')
+  }
+  const base = process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache')
+  return path.join(base, 'orca-usage-requests', 'index-v2.json.gz')
 }
 
 function safeReaddir(dir: string): fs.Dirent[] {
@@ -80,20 +124,6 @@ function walkFiles(
   }
 }
 
-function agyAuthLogFingerprint(rootDir: string): string {
-  const logDir = path.join(rootDir, 'log')
-  const entries = safeReaddir(logDir)
-  let count = 0
-  let newest = 0
-  for (const e of entries) {
-    if (!e.isFile() || !e.name.endsWith('.log')) continue
-    count++
-    const st = safeStat(path.join(logDir, e.name))
-    if (st && st.mtimeMs > newest) newest = st.mtimeMs
-  }
-  return `${count}:${Math.round(newest)}`
-}
-
 function discoverAgyRoot(baseDir: string, out: DiscoveredFile[], seenRoots?: Set<string>): void {
   const resolved = path.resolve(baseDir)
   if (seenRoots) {
@@ -103,21 +133,33 @@ function discoverAgyRoot(baseDir: string, out: DiscoveredFile[], seenRoots?: Set
   const brainDir = path.join(baseDir, 'brain')
   const brainEntries = safeReaddir(brainDir)
   if (!brainEntries.length) return
-  const authFp = agyAuthLogFingerprint(baseDir)
+
   for (const entry of brainEntries) {
     if (!entry.isDirectory()) continue
     const logsDir = path.join(brainDir, entry.name, '.system_generated', 'logs')
-    const fullPath = path.join(logsDir, 'transcript_full.jsonl')
+    // Prefer compact `transcript.jsonl` (~44% smaller, identical MODEL usage fields); fall back to `transcript_full.jsonl`
     const compactPath = path.join(logsDir, 'transcript.jsonl')
-    const target = fs.existsSync(fullPath) ? fullPath : fs.existsSync(compactPath) ? compactPath : ''
-    if (!target) continue
-    const st = safeStat(target)
-    if (!st || st.size === 0) continue
+    const compactSt = safeStat(compactPath)
+    let target = ''
+    let st: fs.Stats | null = null
+    if (compactSt && compactSt.size > 0) {
+      target = compactPath
+      st = compactSt
+    } else {
+      const fullPath = path.join(logsDir, 'transcript_full.jsonl')
+      const fullSt = safeStat(fullPath)
+      if (fullSt && fullSt.size > 0) {
+        target = fullPath
+        st = fullSt
+      }
+    }
+    if (!target || !st) continue
 
     const dbPath = agyConversationDbPath(target)
     const dbSt = safeStat(dbPath)
     const walSt = safeStat(`${dbPath}-wal`)
-    const extraFingerprint = `${dbSt?.mtimeMs || 0}:${dbSt?.size || 0}:${walSt?.mtimeMs || 0}:${walSt?.size || 0}:${authFp}`
+    // Auth timeline is tracked separately so routine CLI log writes never invalidate all conversation DB caches
+    const extraFingerprint = `${dbSt?.mtimeMs || 0}:${dbSt?.size || 0}:${walSt?.mtimeMs || 0}:${walSt?.size || 0}`
 
     out.push({
       agent: 'agy',
@@ -242,35 +284,76 @@ function discoverForHome(home: string, out: DiscoveredFile[], seenAgyRoots?: Set
   )
 }
 
+const WSL_CACHE_TTL_MS = 600_000
 let cachedWslHomes: { at: number; homes: string[] } | null = null
+let wslProbeInflight: Promise<string[]> | null = null
+
+function parseWslDistroHomes(raw: Buffer): string[] {
+  const homes: string[] = []
+  // wsl.exe -l -q outputs UTF-16LE on Windows
+  const text = raw.includes(0) ? raw.toString('utf16le') : raw.toString('utf8')
+  const distros = text
+    .split(/\r?\n/)
+    .map((s) => s.replace(/\0/g, '').trim())
+    .filter((s) => s && !s.startsWith('docker-desktop'))
+
+  for (const distro of distros) {
+    const homeRoot = `\\\\wsl.localhost\\${distro}\\home`
+    for (const u of safeReaddir(homeRoot)) {
+      if (u.isDirectory()) {
+        homes.push(path.join(homeRoot, u.name))
+      }
+    }
+  }
+  return homes
+}
+
+/**
+ * Warms Windows WSL home discovery asynchronously so the worker's first scan never blocks
+ * the event loop on `wsl.exe -l -q`.
+ */
+export function warmWslHomesAsync(): Promise<string[]> {
+  if (process.platform !== 'win32') return Promise.resolve([])
+  const now = Date.now()
+  if (cachedWslHomes && now - cachedWslHomes.at < WSL_CACHE_TTL_MS) {
+    return Promise.resolve(cachedWslHomes.homes)
+  }
+  if (wslProbeInflight) return wslProbeInflight
+  wslProbeInflight = new Promise((resolve) => {
+    try {
+      execFile(
+        'wsl.exe',
+        ['-l', '-q'],
+        { timeout: 1500, windowsHide: true, encoding: 'buffer' },
+        (err, stdout) => {
+          const homes = !err && Buffer.isBuffer(stdout) ? parseWslDistroHomes(stdout) : []
+          cachedWslHomes = { at: Date.now(), homes }
+          wslProbeInflight = null
+          resolve(homes)
+        },
+      )
+    } catch {
+      cachedWslHomes = { at: Date.now(), homes: [] }
+      wslProbeInflight = null
+      resolve([])
+    }
+  })
+  return wslProbeInflight
+}
 
 function discoverWslHomes(): string[] {
   if (process.platform !== 'win32') return []
   const now = Date.now()
-  if (cachedWslHomes && now - cachedWslHomes.at < 300_000) {
+  if (cachedWslHomes && now - cachedWslHomes.at < WSL_CACHE_TTL_MS) {
     return cachedWslHomes.homes
   }
-  const homes: string[] = []
+  let homes: string[] = []
   try {
     const raw = execFileSync('wsl.exe', ['-l', '-q'], {
       timeout: 1500,
       windowsHide: true,
     })
-    // wsl.exe -l -q outputs UTF-16LE on Windows
-    const text = raw.includes(0) ? raw.toString('utf16le') : raw.toString('utf8')
-    const distros = text
-      .split(/\r?\n/)
-      .map((s) => s.replace(/\0/g, '').trim())
-      .filter((s) => s && !s.startsWith('docker-desktop'))
-
-    for (const distro of distros) {
-      const homeRoot = `\\\\wsl.localhost\\${distro}\\home`
-      for (const u of safeReaddir(homeRoot)) {
-        if (u.isDirectory()) {
-          homes.push(path.join(homeRoot, u.name))
-        }
-      }
-    }
+    homes = parseWslDistroHomes(raw)
   } catch {
     // WSL not installed or unavailable
   }
@@ -293,47 +376,182 @@ function parseExtraDirs(raw?: string): { agent: string; dir: string }[] {
   return out
 }
 
-function readByAgent(file: DiscoveredFile, agyTimelines: Map<string, AgyAuthEvent[]>): ParsedCall[] {
+function getOrLoadAgyTimeline(
+  rootDir: string,
+  cache: Map<string, { timeline: AgyAuthEvent[]; sig: string }>,
+): { timeline: AgyAuthEvent[]; sig: string } {
+  const existing = cache.get(rootDir)
+  if (existing) return existing
+  const timeline = readAgyRootAuthTimeline(rootDir)
+  const entry = { timeline, sig: agyAuthTimelineSignature(timeline) }
+  cache.set(rootDir, entry)
+  return entry
+}
+
+function readByAgent(
+  file: DiscoveredFile,
+  agyTimelines: Map<string, { timeline: AgyAuthEvent[]; sig: string }>,
+): { calls: ParsedCall[]; authSig?: string } {
   switch (file.agent) {
     case 'claude':
-      return readClaudeFile(file.path)
+      return { calls: readClaudeFile(file.path) }
     case 'codex':
-      return readCodexFile(file.path)
+      return { calls: readCodexFile(file.path) }
     case 'agy': {
       const rootDir = agyRootDirFromTranscript(file.path)
-      let tl = agyTimelines.get(rootDir)
-      if (!tl) {
-        tl = readAgyRootAuthTimeline(rootDir)
-        agyTimelines.set(rootDir, tl)
-      }
-      return readAgyFile(file.path, tl)
+      const { timeline, sig } = getOrLoadAgyTimeline(rootDir, agyTimelines)
+      return { calls: readAgyFile(file.path, timeline), authSig: sig }
     }
     case 'pi':
-      return readPiFile(file.path, 'pi')
+      return { calls: readPiFile(file.path, 'pi') }
     case 'omp':
-      return readPiFile(file.path, 'omp')
+      return { calls: readPiFile(file.path, 'omp') }
     case 'dsh':
-      return readDshFile(file.path)
+      return { calls: readDshFile(file.path) }
     case 'opencode':
-      return readOpenCodeFile(file.path)
+      return { calls: readOpenCodeFile(file.path) }
     default:
-      return []
+      return { calls: [] }
   }
 }
 
 /**
  * Stateful incremental local session log scanner.
- * Unchanged files (same mtimeMs + size + extraFingerprint) are served from memory in O(1).
+ * - Unchanged files (same mtimeMs + size + extraFingerprint) are served from memory in O(1).
+ * - Stores already-priced `UsageRecord[]` directly (eliminating duplicate ParsedCall memory).
+ * - Optionally persists a compact gzipped index to disk for <50ms cold-start reloads.
  */
 export class LocalLogScanner {
   private cache = new Map<string, CacheEntry>()
+  private lastRecords: UsageRecord[] = []
+  private lastAgentsFound: string[] = []
+  private hasSnapshot = false
+  private cacheFilePath: string | null
+  private diskLoaded = false
+  private persistTimer: ReturnType<typeof setTimeout> | null = null
+
+  constructor(options: ScannerOptions = {}) {
+    this.cacheFilePath = options.cacheFilePath || null
+  }
 
   clearCache(): void {
     this.cache.clear()
+    this.lastRecords = []
+    this.lastAgentsFound = []
+    this.hasSnapshot = false
+    if (this.cacheFilePath) {
+      try {
+        fs.rmSync(this.cacheFilePath, { force: true })
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  dispose(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = null
+      this.flushDiskCacheSync()
+    }
+  }
+
+  private loadDiskCacheOnce(): void {
+    if (this.diskLoaded || !this.cacheFilePath) return
+    this.diskLoaded = true
+    try {
+      if (!fs.existsSync(this.cacheFilePath)) return
+      const gz = fs.readFileSync(this.cacheFilePath)
+      const parsed = JSON.parse(zlib.gunzipSync(gz).toString('utf8')) as Partial<DiskCachePayload>
+      if (!parsed || parsed.v !== DISK_CACHE_VERSION || !parsed.entries || typeof parsed.entries !== 'object') {
+        return
+      }
+      for (const [filePath, item] of Object.entries(parsed.entries)) {
+        if (!item || !Array.isArray(item.r)) continue
+        const recs: UsageRecord[] = item.r.map((r) => ({ ...r, sourceFile: filePath }))
+        this.cache.set(filePath, {
+          agent: item.a,
+          mtimeMs: item.m,
+          size: item.s,
+          extraFingerprint: item.e || '',
+          authSig: item.u,
+          records: recs,
+        })
+      }
+    } catch {
+      // Corrupt or unreadable cache — silently rebuild
+    }
+  }
+
+  private schedulePersistDiskCache(): void {
+    if (!this.cacheFilePath) return
+    if (this.persistTimer) clearTimeout(this.persistTimer)
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null
+      void this.persistDiskCacheAsync()
+    }, 1200)
+  }
+
+  private buildDiskPayload(): Buffer {
+    const entries: DiskCachePayload['entries'] = {}
+    for (const [filePath, entry] of this.cache.entries()) {
+      entries[filePath] = {
+        a: entry.agent,
+        m: entry.mtimeMs,
+        s: entry.size,
+        e: entry.extraFingerprint,
+        ...(entry.authSig !== undefined ? { u: entry.authSig } : {}),
+        r: entry.records.map((rec) => {
+          const { sourceFile: _omit, ...rest } = rec
+          return rest
+        }),
+      }
+    }
+    const payload: DiskCachePayload = { v: DISK_CACHE_VERSION, entries }
+    return zlib.gzipSync(Buffer.from(JSON.stringify(payload), 'utf8'), { level: 1 })
+  }
+
+  private async persistDiskCacheAsync(): Promise<void> {
+    if (!this.cacheFilePath) return
+    const target = this.cacheFilePath
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
+    try {
+      await fs.promises.mkdir(path.dirname(target), { recursive: true })
+      const gz = this.buildDiskPayload()
+      await fs.promises.writeFile(tmp, gz)
+      await fs.promises.rename(tmp, target)
+    } catch {
+      try {
+        await fs.promises.rm(tmp, { force: true })
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  flushDiskCacheSync(): void {
+    if (!this.cacheFilePath) return
+    const target = this.cacheFilePath
+    const tmp = `${target}.${process.pid}.${Date.now()}.tmp`
+    try {
+      fs.mkdirSync(path.dirname(target), { recursive: true })
+      fs.writeFileSync(tmp, this.buildDiskPayload())
+      fs.renameSync(tmp, target)
+    } catch {
+      try {
+        fs.rmSync(tmp, { force: true })
+      } catch {
+        // ignore
+      }
+    }
   }
 
   scan(options: ScanOptions = {}): ScanResult {
     const started = Date.now()
+    if (!options.force) {
+      this.loadDiskCacheOnce()
+    }
+
     const home = options.homeDir || os.homedir()
     const discovered: DiscoveredFile[] = []
     const seenAgyRoots = new Set<string>()
@@ -386,54 +604,91 @@ export class LocalLogScanner {
     const activePaths = new Set<string>()
     let filesScanned = 0
     let filesCached = 0
-    const dedup = new Map<string, ParsedCall>()
-    const agentsSet = new Set<string>()
-    const agyTimelines = new Map<string, AgyAuthEvent[]>()
+    let filesReattributed = 0
+    const agyTimelines = new Map<string, { timeline: AgyAuthEvent[]; sig: string }>()
 
     for (const file of discovered) {
       activePaths.add(file.path)
       const fp = file.extraFingerprint || ''
       const prev = !options.force ? this.cache.get(file.path) : undefined
-      let fileCalls: ParsedCall[]
 
       if (prev && prev.mtimeMs === file.mtimeMs && prev.size === file.size && prev.extraFingerprint === fp) {
-        fileCalls = prev.calls
+        // For agy files, check if root auth timeline changed; if so, re-attribute in memory (no DB/JSONL re-read!)
+        if (file.agent === 'agy') {
+          const rootDir = agyRootDirFromTranscript(file.path)
+          const { timeline, sig } = getOrLoadAgyTimeline(rootDir, agyTimelines)
+          if (sig !== (prev.authSig || '')) {
+            for (const rec of prev.records) {
+              rec.account = timeline.length ? resolveAgyAccountAt(timeline, rec.ts) : undefined
+            }
+            prev.authSig = sig
+            filesReattributed++
+          }
+        }
         filesCached++
       } else {
-        fileCalls = readByAgent(file, agyTimelines)
+        const parsed = readByAgent(file, agyTimelines)
+        const pricedRecords = parsed.calls.map(priceCall)
         this.cache.set(file.path, {
+          agent: file.agent,
           mtimeMs: file.mtimeMs,
           size: file.size,
           extraFingerprint: fp,
-          calls: fileCalls,
+          authSig: parsed.authSig,
+          records: pricedRecords,
         })
         filesScanned++
-      }
-
-      for (const c of fileCalls) {
-        agentsSet.add(c.agent)
-        const existing = dedup.get(c.id)
-        if (!existing || c.ts >= existing.ts) {
-          dedup.set(c.id, c)
-        }
       }
     }
 
     // Prune deleted files from cache
+    let filesPruned = 0
     for (const p of this.cache.keys()) {
       if (!activePaths.has(p)) {
         this.cache.delete(p)
+        filesPruned++
       }
     }
 
-    const calls = Array.from(dedup.values()).sort((a, b) => b.ts - a.ts)
+    const changed = filesScanned > 0 || filesReattributed > 0 || filesPruned > 0 || !this.hasSnapshot
+    if (!changed) {
+      return {
+        calls: this.lastRecords,
+        changed: false,
+        filesScanned: 0,
+        filesCached,
+        durationMs: Date.now() - started,
+        agentsFound: this.lastAgentsFound,
+      }
+    }
+
+    const dedup = new Map<string, UsageRecord>()
+    const agentsSet = new Set<string>()
+    for (const entry of this.cache.values()) {
+      for (const r of entry.records) {
+        agentsSet.add(r.agent)
+        const existing = dedup.get(r.id)
+        if (!existing || r.ts >= existing.ts) {
+          dedup.set(r.id, r)
+        }
+      }
+    }
+
+    this.lastRecords = Array.from(dedup.values()).sort((a, b) => b.ts - a.ts)
+    this.lastAgentsFound = Array.from(agentsSet).sort()
+    this.hasSnapshot = true
+
+    if (filesScanned > 0 || filesReattributed > 0 || filesPruned > 0) {
+      this.schedulePersistDiskCache()
+    }
 
     return {
-      calls,
+      calls: this.lastRecords,
+      changed: true,
       filesScanned,
       filesCached,
       durationMs: Date.now() - started,
-      agentsFound: Array.from(agentsSet).sort(),
+      agentsFound: this.lastAgentsFound,
     }
   }
 }

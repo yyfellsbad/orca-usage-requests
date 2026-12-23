@@ -1,5 +1,5 @@
-import fs from 'node:fs'
 import path from 'node:path'
+import { forEachFileLine, forEachStringLine } from './line-reader.ts'
 import {
   agentDisplayName,
   hasNonZeroUsage,
@@ -45,11 +45,7 @@ interface PiLine {
   }
 }
 
-/**
- * Parses Pi (`~/.pi/agent/sessions/<dir>/<file>.jsonl`) and OMP (`~/.omp/agent/sessions/<dir>/<file>.jsonl`)
- * session files. Handles `--fork` (`parentSession` timestamp cutoff) to avoid double counting.
- */
-export function parsePiJsonl(content: string, filePath: string, agent: 'pi' | 'omp' = 'pi'): ParsedCall[] {
+function createPiLineCollector(filePath: string, agent: 'pi' | 'omp') {
   const calls: ParsedCall[] = []
   const sessionId = path.basename(filePath, '.jsonl')
 
@@ -59,24 +55,24 @@ export function parsePiJsonl(content: string, filePath: string, agent: 'pi' | 'o
   let activeProvider = ''
   let activeModel = ''
 
-  const lines = content.split(/\r?\n/)
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim()
-    if (!line) continue
+  const onLine = (rawLine: string, i: number) => {
+    if (!rawLine) return
     if (
-      !line.includes('"usage"') &&
-      !line.includes('"session"') &&
-      !line.includes('"model_change"') &&
-      !line.includes('"errorMessage"')
+      !rawLine.includes('"usage"') &&
+      !rawLine.includes('"session"') &&
+      !rawLine.includes('"model_change"') &&
+      !rawLine.includes('"errorMessage"')
     ) {
-      continue
+      return
     }
+    const line = rawLine.trim()
+    if (!line) return
 
     let obj: PiLine
     try {
       obj = JSON.parse(line) as PiLine
     } catch {
-      continue
+      return
     }
 
     if (obj.type === 'session') {
@@ -87,7 +83,7 @@ export function parsePiJsonl(content: string, filePath: string, agent: 'pi' | 'o
           forkSince = parseTimestampMs(obj.timestamp)
         }
       }
-      continue
+      return
     }
 
     if (obj.type === 'model_change') {
@@ -106,7 +102,7 @@ export function parsePiJsonl(content: string, filePath: string, agent: 'pi' | 'o
         activeProvider = prov
         activeModel = modelId
       }
-      continue
+      return
     }
 
     let u: PiUsage | undefined
@@ -122,7 +118,7 @@ export function parsePiJsonl(content: string, filePath: string, agent: 'pi' | 'o
 
     if (obj.type === 'message' && obj.message) {
       const m = obj.message
-      if (m.role !== 'assistant') continue
+      if (m.role !== 'assistant') return
       if (m.model) {
         activeModel = m.model
         model = m.model
@@ -146,12 +142,12 @@ export function parsePiJsonl(content: string, filePath: string, agent: 'pi' | 'o
     } else if (obj.type === 'compaction' || obj.type === 'branch_summary') {
       u = obj.usage
     } else {
-      continue
+      return
     }
 
-    if (!model) continue
+    if (!model) return
     const ts = parseTimestampMs(obj.timestamp)
-    if (ts <= 0 || (forkSince > 0 && ts < forkSince)) continue
+    if (ts <= 0 || (forkSince > 0 && ts < forkSince)) return
 
     const input = safeNum(u?.input)
     const output = safeNum(u?.output)
@@ -164,7 +160,7 @@ export function parsePiJsonl(content: string, filePath: string, agent: 'pi' | 'o
         : undefined
 
     if (!hasNonZeroUsage({ in: input, out: output, cache_read: cacheRead, cache_write: cacheWrite, failed })) {
-      continue
+      return
     }
 
     const statusMatch = err ? /^(\d{3})\b/.exec(err) : null
@@ -202,13 +198,24 @@ export function parsePiJsonl(content: string, filePath: string, agent: 'pi' | 'o
     })
   }
 
+  return { calls, onLine }
+}
+
+/**
+ * Parses Pi (`~/.pi/agent/sessions/<dir>/<file>.jsonl`) and OMP (`~/.omp/agent/sessions/<dir>/<file>.jsonl`)
+ * session files. Handles `--fork` (`parentSession` timestamp cutoff) to avoid double counting.
+ */
+export function parsePiJsonl(content: string, filePath: string, agent: 'pi' | 'omp' = 'pi'): ParsedCall[] {
+  const { calls, onLine } = createPiLineCollector(filePath, agent)
+  forEachStringLine(content, onLine)
   return calls
 }
 
 export function readPiFile(filePath: string, agent: 'pi' | 'omp' = 'pi'): ParsedCall[] {
   try {
-    const content = fs.readFileSync(filePath, 'utf8')
-    return parsePiJsonl(content, filePath, agent)
+    const { calls, onLine } = createPiLineCollector(filePath, agent)
+    forEachFileLine(filePath, onLine)
+    return calls
   } catch {
     return []
   }

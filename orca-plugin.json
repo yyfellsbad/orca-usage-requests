@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "usage-requests",
   "name": "Usage Requests",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Standalone AI agent usage & requests observability sidebar: KPI cards, stacked bar/line trend charts, model & provider breakdowns, speed rankings, responsive request table, detail view, CSV export, and status bar summary.",
   "license": "MIT",
   "engines": {
@@ -14,7 +14,8 @@
   "pluginApi": 1,
   "capabilities": [
     { "kind": "settings:own" },
-    { "kind": "storage:own" }
+    { "kind": "storage:own" },
+    { "kind": "notifications:show" }
   ],
   "contributes": {
     "panels": [
@@ -124,8 +125,8 @@
         "description": "Accent color palette for KPI cards, concentric quota rings, charts, and activity heatmap.",
         "type": "string",
         "default": "default",
-        "enum": ["default", "sakura", "ocean", "violet", "amber", "matcha"],
-        "enumLabels": ["Default Emerald", "Sakura Pink (樱花粉)", "Ocean Cyan (晴海蓝)", "Aurora Violet (极光紫)", "Amber Sunset (琥珀落日)", "Matcha Forest (抹茶森绿)"]
+        "enum": ["default", "sakura", "ocean", "violet", "amber", "matcha", "rickmorty", "tomjerry", "brawlstars"],
+        "enumLabels": ["Default Emerald", "Sakura Pink (樱花粉)", "Ocean Cyan (晴海蓝)", "Aurora Violet (极光紫)", "Amber Sunset (琥珀落日)", "Matcha Forest (抹茶森绿)", "Rick & Morty (瑞克与莫蒂)", "Tom & Jerry (猫和老鼠)", "Brawl Stars (荒野乱斗)"]
       }
     ]
   }

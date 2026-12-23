@@ -1,5 +1,5 @@
-import fs from 'node:fs'
 import path from 'node:path'
+import { forEachFileLine, forEachStringLine } from './line-reader.ts'
 import {
   agentDisplayName,
   hasNonZeroUsage,
@@ -48,14 +48,7 @@ interface PendingEntry {
   call: ParsedCall
 }
 
-/**
- * Parses a Claude Code session JSONL file (`~/.claude/projects/<proj>/<session>.jsonl`
- * and `<session>/subagents/*.jsonl`).
- *
- * Follows Magpie's `claude_usage.go` revision rule: multiple streaming chunks for the
- * same `(message.id, requestId)` collapse into a single call keeping the latest revision.
- */
-export function parseClaudeJsonl(content: string, filePath: string): ParsedCall[] {
+function createClaudeLineCollector(filePath: string) {
   const sessionFallback = path.basename(filePath, '.jsonl')
   const isSubagent = filePath.includes(`${path.sep}subagents${path.sep}`) || filePath.includes('/subagents/')
   const byKey = new Map<string, PendingEntry>()
@@ -66,20 +59,20 @@ export function parseClaudeJsonl(content: string, filePath: string): ParsedCall[
   let lastCwd = ''
   let anonIdx = 0
 
-  const lines = content.split(/\r?\n/)
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim()
-    if (!line) continue
-    // Fast pre-filter before JSON.parse
-    const hasUsage = line.includes('"usage"')
-    const isUser = line.includes('"role":"user"') || line.includes('"type":"user"')
-    if (!hasUsage && !isUser && !line.includes('"sessionId"')) continue
+  const onLine = (rawLine: string, i: number) => {
+    if (!rawLine) return
+    // Fast pre-filter before trim & JSON.parse
+    const hasUsage = rawLine.includes('"usage"')
+    const isUser = rawLine.includes('"role":"user"') || rawLine.includes('"type":"user"')
+    if (!hasUsage && !isUser && !rawLine.includes('"sessionId"')) return
+    const line = rawLine.trim()
+    if (!line) return
 
     let obj: ClaudeRawLine
     try {
       obj = JSON.parse(line) as ClaudeRawLine
     } catch {
-      continue
+      return
     }
 
     if (obj.sessionId && typeof obj.sessionId === 'string') {
@@ -92,15 +85,15 @@ export function parseClaudeJsonl(content: string, filePath: string): ParsedCall[
     const ts = parseTimestampMs(obj.timestamp)
     if (obj.type === 'user' || obj.message?.role === 'user') {
       if (ts > 0) lastUserTs = ts
-      continue
+      return
     }
 
     const msg = obj.message
-    if (!msg || msg.role !== 'assistant' || !msg.usage) continue
+    if (!msg || msg.role !== 'assistant' || !msg.usage) return
 
     const u = msg.usage
     const model = (msg.model || '').trim()
-    if (!model || model === '<synthetic>') continue
+    if (!model || model === '<synthetic>') return
 
     const input = safeNum(u.input_tokens)
     const output = safeNum(u.output_tokens)
@@ -112,7 +105,7 @@ export function parseClaudeJsonl(content: string, filePath: string): ParsedCall[
 
     const failed = Boolean(obj.isApiErrorMessage)
     if (!hasNonZeroUsage({ in: input, out: output, cache_read: cacheRead, cache_write: cacheWrite, failed })) {
-      continue
+      return
     }
 
     const callTs = ts > 0 ? ts : Date.now()
@@ -164,19 +157,17 @@ export function parseClaudeJsonl(content: string, filePath: string): ParsedCall[
 
     if (!key) {
       anonymous.push(call)
-      continue
+      return
     }
 
     const existing = byKey.get(key)
     if (!existing) {
       byKey.set(key, { key, call })
     } else {
-      // Keep the revision with higher token totals or later timestamp
       const prev = existing.call
       const prevTotal = prev.in + prev.out + prev.cache_read + prev.cache_write
       const nextTotal = call.in + call.out + call.cache_read + call.cache_write
       if (nextTotal > prevTotal || (nextTotal === prevTotal && call.ts >= prev.ts)) {
-        // Preserve earliest turn start duration if newer revision has larger duration
         if (prev.ms > call.ms && call.ts >= prev.ts) {
           call.ms = call.ts - (prev.ts - prev.ms)
         }
@@ -185,13 +176,30 @@ export function parseClaudeJsonl(content: string, filePath: string): ParsedCall[
     }
   }
 
-  return [...Array.from(byKey.values(), (e) => e.call), ...anonymous]
+  return {
+    onLine,
+    finish: () => [...Array.from(byKey.values(), (e) => e.call), ...anonymous],
+  }
+}
+
+/**
+ * Parses a Claude Code session JSONL file (`~/.claude/projects/<proj>/<session>.jsonl`
+ * and `<session>/subagents/*.jsonl`).
+ *
+ * Follows Magpie's `claude_usage.go` revision rule: multiple streaming chunks for the
+ * same `(message.id, requestId)` collapse into a single call keeping the latest revision.
+ */
+export function parseClaudeJsonl(content: string, filePath: string): ParsedCall[] {
+  const { onLine, finish } = createClaudeLineCollector(filePath)
+  forEachStringLine(content, onLine)
+  return finish()
 }
 
 export function readClaudeFile(filePath: string): ParsedCall[] {
   try {
-    const content = fs.readFileSync(filePath, 'utf8')
-    return parseClaudeJsonl(content, filePath)
+    const { onLine, finish } = createClaudeLineCollector(filePath)
+    forEachFileLine(filePath, onLine)
+    return finish()
   } catch {
     return []
   }

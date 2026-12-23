@@ -1,5 +1,5 @@
-import fs from 'node:fs'
 import path from 'node:path'
+import { forEachFileLine, forEachStringLine } from './line-reader.ts'
 import {
   agentDisplayName,
   hasNonZeroUsage,
@@ -56,15 +56,7 @@ function normalizeCodexTokens(u: CodexTokenUsage) {
   return { in: uncachedIn, out, cache_read: cached, cache_write: cacheWrite, reasoning }
 }
 
-/**
- * Parses a Codex rollout JSONL file (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`).
- *
- * Handles both:
- * 1. `event_msg` with `payload.type === "token_count"` (deduplicating repeated cumulative snapshots
- *    and preferring `last_token_usage` or computing delta from `total_token_usage`).
- * 2. Newer `response_usage` / compaction records with explicit `response_id`.
- */
-export function parseCodexJsonl(content: string, filePath: string): ParsedCall[] {
+function createCodexLineCollector(filePath: string) {
   const calls: ParsedCall[] = []
   const seenResponseIds = new Set<string>()
 
@@ -79,25 +71,24 @@ export function parseCodexJsonl(content: string, filePath: string): ParsedCall[]
   let prevTotal: { in: number; out: number; cache_read: number; cache_write: number; reasoning: number } | null = null
   let seq = 0
 
-  const lines = content.split(/\r?\n/)
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim()
-    if (!line) continue
-
+  const onLine = (rawLine: string) => {
+    if (!rawLine) return
     const interesting =
-      line.includes('"session_meta"') ||
-      line.includes('"turn_context"') ||
-      line.includes('"token_count"') ||
-      line.includes('"response_usage"') ||
-      line.includes('"task_started"') ||
-      line.includes('"latest_token_usage_record"')
-    if (!interesting) continue
+      rawLine.includes('"session_meta"') ||
+      rawLine.includes('"turn_context"') ||
+      rawLine.includes('"token_count"') ||
+      rawLine.includes('"response_usage"') ||
+      rawLine.includes('"task_started"') ||
+      rawLine.includes('"latest_token_usage_record"')
+    if (!interesting) return
+    const line = rawLine.trim()
+    if (!line) return
 
     let obj: CodexRawLine
     try {
       obj = JSON.parse(line) as CodexRawLine
     } catch {
-      continue
+      return
     }
 
     const ts = parseTimestampMs(obj.timestamp)
@@ -108,7 +99,7 @@ export function parseCodexJsonl(content: string, filePath: string): ParsedCall[]
       if (p.cwd) cwd = p.cwd
       if (p.model_provider) providerRaw = p.model_provider
       if (p.model) currentModel = p.model
-      continue
+      return
     }
 
     if (obj.type === 'turn_context' && p) {
@@ -117,25 +108,24 @@ export function parseCodexJsonl(content: string, filePath: string): ParsedCall[]
       const eff = p.effort || p.reasoning_effort
       if (eff) currentEffort = eff
       if (ts > 0) lastTurnStartTs = ts
-      continue
+      return
     }
 
     if (obj.type === 'event_msg' && p?.type === 'task_started') {
       if (ts > 0) lastTurnStartTs = ts
-      continue
+      return
     }
 
-    // Newer explicit response usage or compaction record
     if ((obj.type === 'response_usage' || p?.type === 'response_usage') && (p?.usage || p?.latest_token_usage_record?.usage)) {
       const rec = p?.latest_token_usage_record
       const u = rec?.usage || p?.usage
-      if (!u) continue
+      if (!u) return
       const rid = (rec?.response_id || p?.response_id || '').trim()
-      if (rid && seenResponseIds.has(rid)) continue
+      if (rid && seenResponseIds.has(rid)) return
       if (rid) seenResponseIds.add(rid)
 
       const tok = normalizeCodexTokens(u)
-      if (!hasNonZeroUsage({ ...tok, failed: false })) continue
+      if (!hasNonZeroUsage({ ...tok, failed: false })) return
       const callTs = ts > 0 ? ts : Date.now()
       const ms = lastTurnStartTs > 0 && callTs > lastTurnStartTs && callTs - lastTurnStartTs <= 600_000 ? callTs - lastTurnStartTs : 0
       const model = currentModel || 'codex'
@@ -164,18 +154,16 @@ export function parseCodexJsonl(content: string, filePath: string): ParsedCall[]
         cwd: cwd || undefined,
         sourceFile: filePath,
       })
-      continue
+      return
     }
 
-    // Legacy event_msg token_count
     if (obj.type === 'event_msg' && p?.type === 'token_count' && p.info) {
       const totRaw = p.info.total_token_usage
       const lastRaw = p.info.last_token_usage
 
-      // Deduplicate identical repeated cumulative snapshots emitted by Codex
       if (totRaw) {
         const totKey = `${totRaw.input_tokens || 0}:${totRaw.cached_input_tokens || 0}:${totRaw.output_tokens || 0}:${totRaw.reasoning_output_tokens || 0}`
-        if (totKey === prevTotalKey) continue
+        if (totKey === prevTotalKey) return
         prevTotalKey = totKey
       }
 
@@ -201,7 +189,7 @@ export function parseCodexJsonl(content: string, filePath: string): ParsedCall[]
         tok = prevTotal
       }
 
-      if (!tok || !hasNonZeroUsage({ ...tok, failed: false })) continue
+      if (!tok || !hasNonZeroUsage({ ...tok, failed: false })) return
       const callTs = ts > 0 ? ts : Date.now()
       const ms = lastTurnStartTs > 0 && callTs > lastTurnStartTs && callTs - lastTurnStartTs <= 600_000 ? callTs - lastTurnStartTs : 0
       const model = currentModel || 'codex'
@@ -232,13 +220,28 @@ export function parseCodexJsonl(content: string, filePath: string): ParsedCall[]
     }
   }
 
+  return { calls, onLine }
+}
+
+/**
+ * Parses a Codex rollout JSONL file (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`).
+ *
+ * Handles both:
+ * 1. `event_msg` with `payload.type === "token_count"` (deduplicating repeated cumulative snapshots
+ *    and preferring `last_token_usage` or computing delta from `total_token_usage`).
+ * 2. Newer `response_usage` / compaction records with explicit `response_id`.
+ */
+export function parseCodexJsonl(content: string, filePath: string): ParsedCall[] {
+  const { calls, onLine } = createCodexLineCollector(filePath)
+  forEachStringLine(content, onLine)
   return calls
 }
 
 export function readCodexFile(filePath: string): ParsedCall[] {
   try {
-    const content = fs.readFileSync(filePath, 'utf8')
-    return parseCodexJsonl(content, filePath)
+    const { calls, onLine } = createCodexLineCollector(filePath)
+    forEachFileLine(filePath, onLine)
+    return calls
   } catch {
     return []
   }

@@ -1,6 +1,7 @@
 import { assert, describe, test } from 'orca/testing'
 import { serializeLedgerCsv } from '../csv.ts'
-import { computeAccountWeeklyUsage, queryHeatmap, queryLedger } from '../ledger.ts'
+import { computeAccountCycleHistory, computeAccountWeeklyUsage, queryHeatmap, queryLedger, upsertCycleAnchor } from '../ledger.ts'
+import { cycleCacheHitRate, estimateAccountMaxQuota, projectCycleFloatingMax } from '../../panel/cycles.ts'
 import { heatLevels, sliceHeatmapDays } from '../../panel/heatmap.ts'
 import { cacheHitRate, rowFloorSpeed, rowSpeed } from '../metrics.ts'
 import { lookupModelPrice, priceCall } from '../pricing.ts'
@@ -267,17 +268,27 @@ describe('Pricing, metrics, ledger aggregation, and CSV export', () => {
     const alphaUsage = computeAccountWeeklyUsage(recs, 'alpha@example.com', alphaQuota, now)
     assert.equal(alphaUsage.tokens7d, 150_000)
     assert.equal(alphaUsage.calls7d, 2)
+    assert.equal(alphaUsage.cacheRead7d, 132_000)
+    assert.equal(alphaUsage.cachePrompt7d, 147_000)
+    assert.equal(alphaUsage.cacheHitRate7d, Number((132_000 / 147_000).toFixed(4)))
     assert.equal(alphaUsage.cycleTokens, 100_000)
     assert.equal(alphaUsage.cycleInput, 10_000)
     assert.equal(alphaUsage.cycleOutput, 2_000)
     assert.equal(alphaUsage.cycleCache, 88_000)
+    assert.equal(alphaUsage.cycleCacheRead, 88_000)
+    assert.equal(alphaUsage.cycleCachePrompt, 98_000)
+    assert.equal(alphaUsage.cycleCacheHitRate, Number((88_000 / 98_000).toFixed(4)))
     assert.equal(alphaUsage.cycleCalls, 1)
     assert.ok((alphaUsage.cycleCost ?? 0) >= 0)
 
     const betaUsage = computeAccountWeeklyUsage(recs, 'beta@example.com', undefined, now)
     assert.equal(betaUsage.tokens7d, 25_000)
+    assert.equal(betaUsage.cacheRead7d, 0)
+    assert.equal(betaUsage.cachePrompt7d, 20_000)
+    assert.equal(betaUsage.cacheHitRate7d, 0)
     assert.equal(betaUsage.cycleTokens, undefined)
     assert.equal(betaUsage.cycleInput, undefined)
+    assert.equal(betaUsage.cycleCacheHitRate, undefined)
 
     const scanStats = {
       filesScanned: 1,
@@ -293,5 +304,95 @@ describe('Pricing, metrics, ledger aggregation, and CSV export', () => {
     assert.equal(led.by.account.length, 2)
     assert.equal(led.by.account[0].id, 'alpha@example.com')
     assert.equal(led.by.account[0].tokens, 150_000)
+  })
+
+  test('archives exact cycle anchors and retroactively reconstructs past 7d cycles per account', () => {
+    const now = Date.parse('2026-12-20T04:00:00Z')
+    const rCurrent = Date.parse('2026-12-27T02:55:00Z') // current cycle: Dec 20 02:55 .. Dec 27 02:55
+    const rPrev = Date.parse('2026-12-20T02:55:00Z') // exact past cycle: Dec 13 02:55 .. Dec 20 02:55
+
+    // Merge anchors within ±10 min jitter and keep peak used%
+    let anchors = upsertCycleAnchor([], rPrev, 60, 40, Date.parse('2026-12-18T00:00:00Z'))
+    anchors = upsertCycleAnchor(anchors, rPrev + 120_000, 92, 8, Date.parse('2026-12-19T12:00:00Z'))
+    assert.equal(anchors.length, 1)
+    assert.equal(anchors[0].usedPercent, 92)
+    assert.equal(anchors[0].remainingPercent, 8)
+
+    const recs = [
+      // Current cycle (Dec 20 03:30)
+      priceCall(makeCall({ id: 'c-cur', t: '2026-12-20T03:30:00Z', ts: Date.parse('2026-12-20T03:30:00Z'), account: 'alpha@example.com', in: 1000, out: 500, cache_read: 0 })),
+      // Exact previous cycle (Dec 17)
+      priceCall(makeCall({ id: 'c-prev', t: '2026-12-17T10:00:00Z', ts: Date.parse('2026-12-17T10:00:00Z'), account: 'alpha@example.com', in: 50_000, out: 10_000, cache_read: 40_000 })),
+      // Earlier historical cycle (Dec 09 -> retroactively inferred Dec 06 .. Dec 13)
+      priceCall(makeCall({ id: 'c-old', t: '2026-12-09T10:00:00Z', ts: Date.parse('2026-12-09T10:00:00Z'), account: 'alpha@example.com', in: 20_000, out: 5_000, cache_read: 0 })),
+    ]
+
+    const quotas = {
+      'alpha@example.com': {
+        updatedAt: now,
+        buckets: [
+          {
+            id: 'gemini-weekly',
+            group: 'Gemini Models',
+            window: 'weekly',
+            remainingPercent: 100,
+            usedPercent: 0,
+            resetsAt: rCurrent,
+          },
+        ],
+      },
+    }
+
+    const hist = computeAccountCycleHistory(recs, quotas, { 'alpha@example.com': anchors }, now)
+    assert.equal(hist.accounts.length, 1)
+    const g = hist.accounts[0]
+    assert.equal(g.email, 'alpha@example.com')
+    assert.equal(g.cycles.length, 3)
+    // Newest-first: current -> exact prev -> inferred older
+    assert.equal(g.cycles[0].current, true)
+    assert.equal(g.cycles[0].estimated, false)
+    assert.equal(g.cycles[0].tokens, 1500)
+
+    assert.equal(g.cycles[1].current, false)
+    assert.equal(g.cycles[1].estimated, false)
+    assert.equal(g.cycles[1].tokens, 100_000)
+    assert.equal(g.cycles[1].usedPercent, 92)
+
+    assert.equal(g.cycles[2].current, false)
+    assert.equal(g.cycles[2].estimated, true)
+    assert.equal(g.cycles[2].tokens, 25_000)
+
+    // Max quota estimation prefers reliable usedPercent (>=10%) ratio over low-progress or peak
+    const estRatio = estimateAccountMaxQuota(g, 'tokens')
+    assert.ok(estRatio)
+    assert.equal(estRatio.basis, 'ratio')
+    assert.equal(estRatio.ratioPct, 92)
+    assert.ok(Math.abs(estRatio.value - 100_000 / 0.92) < 1)
+
+    // Falls back to peak completed cycle when only tiny <10% usedPercent exists
+    const estPeak = estimateAccountMaxQuota(
+      {
+        email: 'beta@example.com',
+        totalTokens: 330_000,
+        totalCalls: 100,
+        totalCost: 50,
+        cycles: [
+          { ...g.cycles[0], tokens: 6_000, usedPercent: 2, remainingPercent: 98 },
+          { ...g.cycles[1], tokens: 324_000, usedPercent: undefined, remainingPercent: undefined },
+        ],
+      },
+      'tokens',
+    )
+    assert.ok(estPeak)
+    assert.equal(estPeak.basis, 'peak')
+    assert.equal(estPeak.value, 324_000)
+
+    // Floating max responds to cache hit rate via weighted token units (immune to unpriced calls)
+    const highCacheCycle = { ...g.cycles[1], tokens: 300_000_000, input: 6_000_000, output: 1_500_000, cache: 292_500_000, cost: 90, calls: 1000, usedPercent: undefined }
+    const lowCacheCycle = { ...g.cycles[1], tokens: 300_000_000, input: 24_000_000, output: 1_500_000, cache: 274_500_000, cost: 10, calls: 1000, usedPercent: undefined }
+    assert.ok((cycleCacheHitRate(highCacheCycle) || 0) > (cycleCacheHitRate(lowCacheCycle) || 0))
+    const hiMax = projectCycleFloatingMax(highCacheCycle, 'tokens', 56_000_000, 112, 310_000_000)
+    const loMax = projectCycleFloatingMax(lowCacheCycle, 'tokens', 56_000_000, 112, 310_000_000)
+    assert.ok(hiMax > loMax)
   })
 })

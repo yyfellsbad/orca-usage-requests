@@ -1,4 +1,5 @@
 import type {
+  AccountCyclesResponse,
   AgyAccountStatus,
   AgyQuotaSnapshot,
   AgyWakeupState,
@@ -18,13 +19,17 @@ import type {
   UsageRecord,
 } from '../protocol.ts'
 import '../protocol.ts'
-import { allTokensOf, cacheHitRate } from '../core/metrics.ts'
+import { allTokensOf } from '../core/metrics.ts'
 import { hideChartTooltip, renderBreakdownRank, renderSpeedRanking, renderTrendChart } from './charts.ts'
+import { buildCyclesCard, type CyclesRange, type CyclesViewMode } from './cycles.ts'
 import { renderRequestDetail } from './detail.ts'
-import { fmtCompact, fmtCost, fmtDuration, fmtExact, fmtPct, fmtSpeed } from './format.ts'
+import { fmtCompact, fmtCost, fmtExact } from './format.ts'
 import { buildHeatmapCard } from './heatmap.ts'
 import { ICONS, svgIcon } from './icons.ts'
 import { buildQuotaCard, type AccountNotice, type PendingProcessGuard } from './quota.ts'
+import { buildBrawlStarsBanner, ensureBrawlStarsThemeAssets } from './brawl-stars.ts'
+import { buildRickMortyBanner, ensureRickMortyThemeAssets } from './rick-morty.ts'
+import { buildTomJerryBanner, ensureTomJerryThemeAssets } from './tom-jerry.ts'
 import { renderRequestsTable } from './table.ts'
 
 const PERIOD_OPTIONS: readonly [PeriodPreset, string][] = [
@@ -54,6 +59,9 @@ const PREFS_STORAGE_KEY = 'ui.prefs.v1'
 const PAGE_LIMIT = 50
 
 const THEME_PRESETS: readonly { id: ThemeAccent; name: string; c1: string; c2: string }[] = [
+  { id: 'rickmorty', name: '瑞克与莫蒂', c1: '#84e84c', c2: '#4ecde6' },
+  { id: 'tomjerry', name: '猫和老鼠', c1: '#f4b942', c2: '#6a96c7' },
+  { id: 'brawlstars', name: '荒野乱斗', c1: '#ffce2b', c2: '#c084fc' },
   { id: 'sakura', name: '樱花粉', c1: '#f472b6', c2: '#fbcfe8' },
   { id: 'default', name: '翡翠默认', c1: '#34d399', c2: '#38bdf8' },
   { id: 'ocean', name: '晴海蓝', c1: '#38bdf8', c2: '#22d3ee' },
@@ -62,8 +70,66 @@ const THEME_PRESETS: readonly { id: ThemeAccent; name: string; c1: string; c2: s
   { id: 'matcha', name: '抹茶森绿', c1: '#86efac', c2: '#2dd4bf' },
 ]
 
+type SectionId = 'kpi' | 'quota' | 'cycles' | 'analytics' | 'heatmap' | 'table'
+
+const DEFAULT_SECTION_ORDER: readonly SectionId[] = ['kpi', 'quota', 'cycles', 'analytics', 'heatmap', 'table']
+
+const SECTION_META: Record<SectionId, { label: string; desc: string }> = {
+  kpi: { label: '指标总览', desc: 'Tokens · 估算花费 · 请求数' },
+  quota: { label: '反重力额度', desc: '账号切换 · 周期用量 · 同心圆 · 缓存与速度图' },
+  cycles: { label: '过往周期记录', desc: '分账号历史 7 天周期用量对比与下钻' },
+  analytics: { label: '趋势与排行', desc: '柱状/折线趋势图 · 维度占比 · 速度榜' },
+  heatmap: { label: '活跃热力图', desc: '近3月 / 半年 / 1年日历热力图' },
+  table: { label: '请求明细', desc: '单次调用列表 · 分页 · 详情下钻' },
+}
+
+function isSectionId(v: unknown): v is SectionId {
+  return v === 'kpi' || v === 'quota' || v === 'cycles' || v === 'analytics' || v === 'heatmap' || v === 'table'
+}
+
+function normalizeSectionOrder(raw: unknown): SectionId[] {
+  const out: SectionId[] = []
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (isSectionId(item) && !out.includes(item)) out.push(item)
+    }
+  }
+  for (const id of DEFAULT_SECTION_ORDER) {
+    if (!out.includes(id)) {
+      if (id === 'cycles') {
+        const qIdx = out.indexOf('quota')
+        if (qIdx >= 0) out.splice(qIdx + 1, 0, id)
+        else out.push(id)
+      } else {
+        out.push(id)
+      }
+    }
+  }
+  return out
+}
+
+function normalizeHiddenSections(raw: unknown): SectionId[] {
+  const out: SectionId[] = []
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (isSectionId(item) && !out.includes(item)) out.push(item)
+    }
+  }
+  return out
+}
+
 function isThemeAccent(v: unknown): v is ThemeAccent {
-  return v === 'default' || v === 'sakura' || v === 'ocean' || v === 'violet' || v === 'amber' || v === 'matcha'
+  return (
+    v === 'default' ||
+    v === 'sakura' ||
+    v === 'ocean' ||
+    v === 'violet' ||
+    v === 'amber' ||
+    v === 'matcha' ||
+    v === 'rickmorty' ||
+    v === 'tomjerry' ||
+    v === 'brawlstars'
+  )
 }
 
 interface UiPrefs {
@@ -78,10 +144,17 @@ interface UiPrefs {
   heatmapOpen?: boolean
   heatmapMetric?: HeatmapMetric
   heatmapRange?: HeatmapRange
+  cyclesOpen?: boolean
+  cyclesOnlyPast?: boolean
+  cyclesMetric?: HeatmapMetric
+  cyclesViewMode?: CyclesViewMode
+  cyclesRange?: CyclesRange
   analyticsOpen?: boolean
   tableOpen?: boolean
   autoRefresh?: boolean
   themeAccent?: ThemeAccent
+  sectionOrder?: SectionId[]
+  hiddenSections?: SectionId[]
 }
 
 const state = {
@@ -99,7 +172,10 @@ const state = {
   } as PluginConfig,
   themeAccent: 'default' as ThemeAccent,
   themeMenuOpen: false,
+  layoutMenuOpen: false,
   filterOpen: false,
+  sectionOrder: [...DEFAULT_SECTION_ORDER] as SectionId[],
+  hiddenSections: [] as SectionId[],
   period: 'today',
   customRangeOpen: false,
   day: '',
@@ -129,6 +205,13 @@ const state = {
   heatmapMetric: 'tokens' as HeatmapMetric,
   heatmapRange: '3m' as HeatmapRange,
   heatmap: null as HeatmapResponse | null,
+  cyclesOpen: true,
+  cyclesOnlyPast: false,
+  cyclesMetric: 'tokens' as HeatmapMetric,
+  cyclesViewMode: 'absolute' as CyclesViewMode,
+  cyclesRange: '8w' as CyclesRange,
+  cyclesAccount: '',
+  accountCycles: null as AccountCyclesResponse | null,
   analyticsOpen: true,
   tableOpen: true,
   autoRefresh: true,
@@ -148,6 +231,7 @@ let searchTimer: ReturnType<typeof setTimeout> | null = null
 let autoTimer: ReturnType<typeof setInterval> | null = null
 let toastTimer: ReturnType<typeof setTimeout> | null = null
 let chartResizeObs: ResizeObserver | null = null
+let renderRafId: number | null = null
 
 const app = document.getElementById('app') as HTMLDivElement
 
@@ -166,6 +250,13 @@ function applyThemeAccent(accent: ThemeAccent): void {
     delete document.documentElement.dataset.accent
   } else {
     document.documentElement.dataset.accent = accent
+    if (accent === 'rickmorty') {
+      ensureRickMortyThemeAssets()
+    } else if (accent === 'tomjerry') {
+      ensureTomJerryThemeAssets()
+    } else if (accent === 'brawlstars') {
+      ensureBrawlStarsThemeAssets()
+    }
   }
 }
 
@@ -182,11 +273,18 @@ function savePrefs(): void {
     heatmapOpen: state.heatmapOpen,
     heatmapMetric: state.heatmapMetric,
     heatmapRange: state.heatmapRange,
+    cyclesOpen: state.cyclesOpen,
+    cyclesOnlyPast: state.cyclesOnlyPast,
+    cyclesMetric: state.cyclesMetric,
+    cyclesViewMode: state.cyclesViewMode,
+    cyclesRange: state.cyclesRange,
     analyticsOpen: state.analyticsOpen,
     tableOpen: state.tableOpen,
     autoRefresh: state.autoRefresh,
+    sectionOrder: state.sectionOrder,
+    hiddenSections: state.hiddenSections,
   }
-  void window.orca.storage.set(PREFS_STORAGE_KEY, prefs as unknown as Record<string, string | boolean>).catch(() => {})
+  void window.orca.storage.set(PREFS_STORAGE_KEY, prefs as unknown as Record<string, string | boolean | string[]>).catch(() => {})
 }
 
 async function fetchAccountStatus(probe = false): Promise<void> {
@@ -196,7 +294,7 @@ async function fetchAccountStatus(probe = false): Promise<void> {
       // Processes are now clear — clear the guard banner automatically
       state.pendingGuard = null
     }
-    if (!state.selectedRow) render()
+    if (!state.selectedRow && state.ledger) render()
   } catch {
     // ignore
   }
@@ -322,7 +420,7 @@ async function handleRemoveProfile(email: string): Promise<void> {
 async function fetchWakeupStatus(): Promise<void> {
   try {
     state.wakeupState = await window.orca.plugin.request('quota.agy.wakeupStatus')
-    if (!state.selectedRow) render()
+    if (!state.selectedRow && state.ledger) render()
   } catch {
     // ignore
   }
@@ -332,10 +430,28 @@ async function handleToggleWakeup(): Promise<void> {
   const next = !state.wakeupState?.enabled
   try {
     state.wakeupState = await window.orca.plugin.request('quota.agy.wakeupConfig', { enabled: next })
-    showToast(next ? '已开启当前账号 7d 自动叫醒' : '已关闭 7d 自动叫醒')
+    showToast(next ? '已开启全账号 7d 单向自动叫醒（切号前 60s 提醒）' : '已关闭 7d 自动叫醒')
     if (!state.selectedRow) render()
   } catch (err) {
     showToast(err instanceof Error ? err.message : '设置自动叫醒失败', true)
+  }
+}
+
+async function handleRespondWakeup(action: 'confirm' | 'snooze' | 'skip'): Promise<void> {
+  try {
+    const next = await window.orca.plugin.request('quota.agy.wakeupRespond', {
+      action,
+      snoozeMinutes: 15,
+    })
+    state.wakeupState = next
+    if (action === 'confirm') {
+      showToast('正在执行单向切号唤醒…')
+    } else if (next.lastMessage) {
+      showToast(next.lastMessage)
+    }
+    if (!state.selectedRow) render()
+  } catch (err) {
+    showToast(err instanceof Error ? err.message : '操作失败', true)
   }
 }
 
@@ -388,7 +504,7 @@ async function handleTriggerWakeup(email?: string, stopProcesses = false): Promi
 async function fetchQuota(refresh = false): Promise<void> {
   if (state.quotaLoading) return
   state.quotaLoading = true
-  if (!state.selectedRow) render()
+  if (!state.selectedRow && state.ledger) render()
   try {
     const snap = await window.orca.plugin.request('quota.agy.get', { refresh })
     state.quota = snap
@@ -400,7 +516,7 @@ async function fetchQuota(refresh = false): Promise<void> {
     }
   } finally {
     state.quotaLoading = false
-    if (!state.selectedRow) render()
+    if (!state.selectedRow && state.ledger) render()
   }
 }
 
@@ -435,6 +551,7 @@ function currentHeatmapQuery(): HeatmapQuery {
 }
 
 async function fetchHeatmap(force = false): Promise<void> {
+  if (state.hiddenSections.includes('heatmap')) return
   const q = currentHeatmapQuery()
   const key = JSON.stringify(q)
   if (!force && state.heatmap && key === lastHeatKey) return
@@ -453,8 +570,23 @@ async function fetchHeatmap(force = false): Promise<void> {
   }
 }
 
+async function fetchAccountCycles(): Promise<void> {
+  if (state.hiddenSections.includes('cycles')) return
+  try {
+    const res = await window.orca.plugin.request('ledger.accountCycles')
+    const unchanged = state.accountCycles && JSON.stringify(res) === JSON.stringify(state.accountCycles)
+    state.accountCycles = res
+    if (!unchanged && !state.selectedRow && state.ledger) {
+      render()
+    }
+  } catch {
+    // Non-critical
+  }
+}
+
 async function fetchLedger(quiet = false): Promise<void> {
   void fetchHeatmap(false)
+  if (!state.accountCycles) void fetchAccountCycles()
   const seq = ++reqSeq
   if (!quiet) {
     if (!state.ledger) {
@@ -508,7 +640,7 @@ async function manualRefresh(): Promise<void> {
       window.orca.plugin.request('ledger.refresh', { force: false }),
       fetchQuota(true),
     ])
-    await Promise.all([fetchLedger(false), fetchHeatmap(true)])
+    await Promise.all([fetchLedger(false), fetchHeatmap(true), fetchAccountCycles()])
     showToast(`已刷新 ${fmtExact(res.totalRecords)} 条记录（扫描 ${res.filesScanned} 个更新文件）`)
   } catch (err) {
     showToast(err instanceof Error ? err.message : '刷新失败', true)
@@ -577,12 +709,9 @@ function closeRowDetail(): void {
   }
 }
 
-function buildTopbar(): HTMLElement {
-  const bar = document.createElement('div')
-  bar.className = 'topbar'
-
+function buildPeriodSegs(compact = true): HTMLElement {
   const segs = document.createElement('div')
-  segs.className = 'segs'
+  segs.className = `segs${compact ? ' period-segs-compact' : ''}`
   segs.setAttribute('role', 'group')
   segs.setAttribute('aria-label', '时间段')
 
@@ -620,7 +749,10 @@ function buildTopbar(): HTMLElement {
     render()
   }
   segs.append(customBtn)
+  return segs
+}
 
+function buildTopbarActions(): HTMLElement {
   const right = document.createElement('div')
   right.className = 'topbar-right icon-group'
 
@@ -640,6 +772,7 @@ function buildTopbar(): HTMLElement {
   themeBtn.onclick = (e) => {
     e.stopPropagation()
     state.filterOpen = false
+    state.layoutMenuOpen = false
     state.themeMenuOpen = !state.themeMenuOpen
     render()
   }
@@ -685,6 +818,177 @@ function buildTopbar(): HTMLElement {
     themeWrap.append(pop)
   }
 
+  // Section layout (order & visibility) picker button + popover
+  const layoutWrap = document.createElement('div')
+  layoutWrap.className = 'theme-anchor'
+  const isCustomLayout =
+    state.hiddenSections.length > 0 ||
+    state.sectionOrder.some((id, i) => id !== DEFAULT_SECTION_ORDER[i])
+  const layoutBtn = document.createElement('button')
+  layoutBtn.type = 'button'
+  layoutBtn.className = `icon-btn ghost layout-btn${state.layoutMenuOpen ? ' active' : ''}${isCustomLayout ? ' has-custom' : ''}`
+  layoutBtn.title = `自定义板块顺序与显示${state.hiddenSections.length > 0 ? `（已隐藏 ${state.hiddenSections.length} 项）` : ''}`
+  layoutBtn.setAttribute('aria-label', '调整板块布局')
+  layoutBtn.setAttribute('aria-expanded', String(state.layoutMenuOpen))
+  layoutBtn.append(svgIcon(ICONS.layout, 14, 1.8))
+  layoutBtn.onclick = (e) => {
+    e.stopPropagation()
+    state.filterOpen = false
+    state.themeMenuOpen = false
+    state.layoutMenuOpen = !state.layoutMenuOpen
+    render()
+  }
+  layoutWrap.append(layoutBtn)
+
+  if (state.layoutMenuOpen) {
+    const pop = document.createElement('div')
+    pop.className = 'layout-pop'
+    pop.setAttribute('role', 'dialog')
+    pop.setAttribute('aria-label', '板块顺序与显示')
+    pop.onclick = (e) => e.stopPropagation()
+
+    const headRow = document.createElement('div')
+    headRow.className = 'layout-pop-head'
+    const title = document.createElement('span')
+    title.className = 'theme-pop-title'
+    title.textContent = '板块布局'
+    headRow.append(title)
+    if (isCustomLayout) {
+      const resetBtn = document.createElement('button')
+      resetBtn.type = 'button'
+      resetBtn.className = 'layout-reset-btn'
+      resetBtn.textContent = '恢复默认'
+      resetBtn.onclick = () => {
+        const wasHeatHidden = state.hiddenSections.includes('heatmap')
+        const wasCyclesHidden = state.hiddenSections.includes('cycles')
+        state.sectionOrder = [...DEFAULT_SECTION_ORDER]
+        state.hiddenSections = []
+        savePrefs()
+        if (wasHeatHidden) void fetchHeatmap(false)
+        if (wasCyclesHidden) void fetchAccountCycles()
+        render()
+        showToast('已恢复默认板块布局')
+      }
+      headRow.append(resetBtn)
+    }
+    pop.append(headRow)
+
+    const list = document.createElement('div')
+    list.className = 'layout-list'
+    let dragId: SectionId | null = null
+
+    const moveSection = (fromIdx: number, toIdx: number) => {
+      if (fromIdx === toIdx || fromIdx < 0 || toIdx < 0 || toIdx >= state.sectionOrder.length) return
+      const next = [...state.sectionOrder]
+      const [moved] = next.splice(fromIdx, 1)
+      next.splice(toIdx, 0, moved)
+      state.sectionOrder = next
+      savePrefs()
+      render()
+    }
+
+    state.sectionOrder.forEach((id, idx) => {
+      const meta = SECTION_META[id]
+      const hidden = state.hiddenSections.includes(id)
+      const row = document.createElement('div')
+      row.className = `layout-row${hidden ? ' is-hidden' : ''}`
+      row.draggable = true
+      row.title = meta.desc
+
+      row.addEventListener('dragstart', (e) => {
+        dragId = id
+        row.classList.add('dragging')
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = 'move'
+          e.dataTransfer.setData('text/plain', id)
+        }
+      })
+      row.addEventListener('dragend', () => {
+        dragId = null
+        row.classList.remove('dragging')
+        list.querySelectorAll('.drag-over').forEach((n) => n.classList.remove('drag-over'))
+      })
+      row.addEventListener('dragover', (e) => {
+        e.preventDefault()
+        if (!dragId || dragId === id) return
+        row.classList.add('drag-over')
+      })
+      row.addEventListener('dragleave', () => {
+        row.classList.remove('drag-over')
+      })
+      row.addEventListener('drop', (e) => {
+        e.preventDefault()
+        row.classList.remove('drag-over')
+        const src = dragId || (e.dataTransfer?.getData('text/plain') as SectionId | '')
+        if (!src || !isSectionId(src) || src === id) return
+        const fromIdx = state.sectionOrder.indexOf(src)
+        const toIdx = state.sectionOrder.indexOf(id)
+        moveSection(fromIdx, toIdx)
+      })
+
+      const grip = document.createElement('span')
+      grip.className = 'layout-grip'
+      grip.title = '拖拽排序'
+      grip.append(svgIcon(ICONS.grip, 12, 2.2))
+
+      const toggleBtn = document.createElement('button')
+      toggleBtn.type = 'button'
+      toggleBtn.className = `layout-switch${hidden ? '' : ' on'}`
+      toggleBtn.setAttribute('role', 'switch')
+      toggleBtn.setAttribute('aria-checked', String(!hidden))
+      toggleBtn.setAttribute('aria-label', `${hidden ? '显示' : '隐藏'}${meta.label}`)
+      toggleBtn.onclick = () => {
+        if (hidden) {
+          state.hiddenSections = state.hiddenSections.filter((s) => s !== id)
+          if (id === 'heatmap' && !state.heatmap) {
+            void fetchHeatmap(false)
+          } else if (id === 'cycles' && !state.accountCycles) {
+            void fetchAccountCycles()
+          }
+        } else {
+          state.hiddenSections = [...state.hiddenSections, id]
+        }
+        savePrefs()
+        render()
+      }
+
+      const name = document.createElement('span')
+      name.className = 'layout-name'
+      name.textContent = meta.label
+      name.onclick = () => toggleBtn.click()
+
+      const arrows = document.createElement('div')
+      arrows.className = 'layout-arrows'
+
+      const upBtn = document.createElement('button')
+      upBtn.type = 'button'
+      upBtn.className = 'layout-mv-btn'
+      upBtn.title = '上移'
+      upBtn.disabled = idx === 0
+      upBtn.append(svgIcon(ICONS.chevUp, 11, 2))
+      upBtn.onclick = () => moveSection(idx, idx - 1)
+
+      const downBtn = document.createElement('button')
+      downBtn.type = 'button'
+      downBtn.className = 'layout-mv-btn'
+      downBtn.title = '下移'
+      downBtn.disabled = idx === state.sectionOrder.length - 1
+      downBtn.append(svgIcon(ICONS.chevDown, 11, 2))
+      downBtn.onclick = () => moveSection(idx, idx + 1)
+
+      arrows.append(upBtn, downBtn)
+      row.append(grip, toggleBtn, name, arrows)
+      list.append(row)
+    })
+
+    const hint = document.createElement('div')
+    hint.className = 'layout-pop-hint'
+    hint.textContent = '拖拽或点击箭头调整顺序，开关控制显隐'
+
+    pop.append(list, hint)
+    layoutWrap.append(pop)
+  }
+
   // Auto-refresh toggle
   const autoBtn = document.createElement('button')
   autoBtn.type = 'button'
@@ -721,9 +1025,8 @@ function buildTopbar(): HTMLElement {
   expBtn.append(svgIcon(ICONS.download, 14, 1.8))
   expBtn.onclick = () => void exportCsv()
 
-  right.append(themeWrap, autoBtn, refBtn, expBtn)
-  bar.append(segs, right)
-  return bar
+  right.append(layoutWrap, themeWrap, autoBtn, refBtn, expBtn)
+  return right
 }
 
 function buildRangeBar(): HTMLElement | null {
@@ -827,11 +1130,12 @@ function buildFilterBar(l: LedgerResponse | null): HTMLElement {
   filterBtn.onclick = (e) => {
     e.stopPropagation()
     state.themeMenuOpen = false
+    state.layoutMenuOpen = false
     state.filterOpen = !state.filterOpen
     render()
   }
 
-  mainRow.append(sw, filterBtn)
+  mainRow.append(sw, filterBtn, buildTopbarActions())
   wrap.append(mainRow)
 
   // Secondary filters: inline 3-col grid on wide widths, sleek drawer card on narrow widths
@@ -1117,9 +1421,23 @@ function buildKpiGrid(l: LedgerResponse): HTMLElement {
         : '按有效单价估算'
   cCost.append(subCost)
 
-  // Row 2/3 Telemetry Cards: Requests + Cache Hit + Output Speed (full-width horizontal on narrow)
-  // 3. Requests
-  const cReq = makeCard('kpi-stat kpi-req', ICONS.pulse, '请求数', fmtCompact(t.calls), '', '', `${fmtExact(t.calls)} 次请求`)
+  // 3. Requests (full-width horizontal on narrow < 520px, 3rd equal column on wide >= 520px)
+  const cReq = document.createElement('div')
+  cReq.className = 'kpi-card kpi-hero kpi-req'
+  cReq.title = `${fmtExact(t.calls)} 次请求`
+
+  const reqMeta = document.createElement('div')
+  reqMeta.className = 'kpi-req-meta'
+  const reqHead = document.createElement('div')
+  reqHead.className = 'kpi-head'
+  const reqIco = document.createElement('span')
+  reqIco.className = 'kpi-ico'
+  reqIco.append(svgIcon(ICONS.pulse, 13, 1.85))
+  const reqK = document.createElement('span')
+  reqK.className = 'kpi-k'
+  reqK.textContent = '请求数'
+  reqHead.append(reqIco, reqK)
+
   const subReq = document.createElement('div')
   subReq.className = 'kpi-sub num'
   if (t.errors > 0) {
@@ -1141,73 +1459,17 @@ function buildKpiGrid(l: LedgerResponse): HTMLElement {
   } else {
     subReq.textContent = t.calls > 0 ? '100% 成功' : '暂无请求'
   }
-  cReq.append(subReq)
+  reqMeta.append(reqHead, subReq)
 
-  // 4. Cache hit rate (unified dark main number + semantic emerald/theme progress bar)
-  const hit = cacheHitRate(t)
-  const cHit = makeCard(
-    'kpi-stat kpi-cache',
-    ICONS.cache,
-    '缓存命中',
-    fmtPct(hit),
-    '',
-    '',
-    hit !== null
-      ? `缓存读取 ${fmtExact(t.cache_read)} / 完整 Prompt ${fmtExact(t.input + t.cache_read + t.cache_write)}`
-      : '暂无缓存统计',
-  )
-  const meter = document.createElement('div')
-  meter.className = 'meter kpi-meter'
-  const fill = document.createElement('i')
-  fill.style.width = `${((hit || 0) * 100).toFixed(1)}%`
-  meter.append(fill)
-  cHit.append(meter)
+  const reqValRow = document.createElement('div')
+  reqValRow.className = 'kpi-v-row kpi-req-val'
+  const reqV = document.createElement('span')
+  reqV.className = 'kpi-v num'
+  reqV.textContent = fmtCompact(t.calls)
+  reqValRow.append(reqV)
 
-  // 5. Output speed + avg TTFT (horizontal col-span-2 card on narrow, 3rd telemetry col on wide)
-  const rawSpeed =
-    t.median_tps > 0
-      ? Math.round(t.median_tps).toString()
-      : t.median_floor_tps > 0
-        ? `≥${Math.round(t.median_floor_tps)}`
-        : '—'
-  const speedUnit = t.median_tps > 0 || t.median_floor_tps > 0 ? 'tok/s' : ''
-  const avgTtft = t.timed > 0 ? t.ttft_ms / t.timed : 0
-  const cSpd = document.createElement('div')
-  cSpd.className = 'kpi-card kpi-stat kpi-speed'
-  cSpd.title = `流式响应首字后中位输出速度${avgTtft > 0 ? ` · 均首字 ${fmtDuration(avgTtft)}（${fmtExact(t.timed)} 条计时）` : ''}`
-
-  const spdMeta = document.createElement('div')
-  spdMeta.className = 'kpi-speed-meta'
-  const spdHead = document.createElement('div')
-  spdHead.className = 'kpi-head'
-  const spdIco = document.createElement('span')
-  spdIco.className = 'kpi-ico'
-  spdIco.append(svgIcon(ICONS.bolt, 13, 1.85))
-  const spdK = document.createElement('span')
-  spdK.className = 'kpi-k'
-  spdK.textContent = '输出速度'
-  spdHead.append(spdIco, spdK)
-
-  const subSpd = document.createElement('div')
-  subSpd.className = 'kpi-sub num'
-  subSpd.textContent = avgTtft > 0 ? `首字耗时 ${fmtDuration(avgTtft)}` : '暂无 TTFT'
-  spdMeta.append(spdHead, subSpd)
-
-  const spdValRow = document.createElement('div')
-  spdValRow.className = 'kpi-v-row kpi-speed-val'
-  const spdV = document.createElement('span')
-  spdV.className = 'kpi-v num'
-  spdV.textContent = rawSpeed
-  spdValRow.append(spdV)
-  if (speedUnit) {
-    const spdU = document.createElement('span')
-    spdU.className = 'kpi-unit num'
-    spdU.textContent = speedUnit
-    spdValRow.append(spdU)
-  }
-
-  cSpd.append(spdMeta, spdValRow)
-  grid.append(cSpd)
+  cReq.append(reqMeta, reqValRow)
+  grid.append(cReq)
 
   return grid
 }
@@ -1231,15 +1493,17 @@ function buildAnalyticsSection(l: LedgerResponse): HTMLElement {
     savePrefs()
     render()
   }
-  head.append(toggle)
+  head.append(toggle, buildPeriodSegs(true))
 
   if (!state.analyticsOpen) {
-    const brief = document.createElement('span')
-    brief.className = 'faint'
-    brief.style.fontSize = '10.5px'
-    brief.textContent = `${l.bucket === 'hour' ? '按小时' : l.bucket === 'day' ? '按天' : '按周'} · 已折叠`
-    head.append(brief)
     card.append(head)
+    const rb = buildRangeBar()
+    if (rb) {
+      const rbWrap = document.createElement('div')
+      rbWrap.className = 'section-range-wrap'
+      rbWrap.append(rb)
+      card.append(rbWrap)
+    }
     return card
   }
 
@@ -1247,6 +1511,22 @@ function buildAnalyticsSection(l: LedgerResponse): HTMLElement {
 
   const body = document.createElement('div')
   body.className = 'section-body'
+
+  const rb = buildRangeBar()
+  if (rb) body.append(rb)
+
+  if (!l.total && !l.day) {
+    const empty = document.createElement('div')
+    empty.className = 'empty-box analytics-empty'
+    const strong = document.createElement('strong')
+    strong.textContent = '当前时段暂无请求记录'
+    const sub = document.createElement('span')
+    sub.textContent = '可点击上方「7 天 / 30 天 / 全部」切换统计范围。'
+    empty.append(strong, sub)
+    body.append(empty)
+    card.append(body)
+    return card
+  }
 
   // Chart controls row: metric pills + bars/line toggle + split pills
   const controls = document.createElement('div')
@@ -1407,6 +1687,14 @@ function buildAnalyticsSection(l: LedgerResponse): HTMLElement {
 }
 
 function render(): void {
+  if (renderRafId !== null) return
+  renderRafId = requestAnimationFrame(() => {
+    renderRafId = null
+    renderNow()
+  })
+}
+
+function renderNow(): void {
   if (chartResizeObs) {
     chartResizeObs.disconnect()
     chartResizeObs = null
@@ -1420,12 +1708,15 @@ function render(): void {
   }
 
   const frag = document.createDocumentFragment()
-  frag.append(buildTopbar())
-
-  const rangeBar = buildRangeBar()
-  if (rangeBar) frag.append(rangeBar)
-
   frag.append(buildFilterBar(state.ledger))
+
+  if (state.themeAccent === 'rickmorty') {
+    frag.append(buildRickMortyBanner())
+  } else if (state.themeAccent === 'tomjerry') {
+    frag.append(buildTomJerryBanner())
+  } else if (state.themeAccent === 'brawlstars') {
+    frag.append(buildBrawlStarsBanner())
+  }
 
   const chips = buildActiveChips()
   if (chips) frag.append(chips)
@@ -1459,123 +1750,224 @@ function render(): void {
   }
 
   const l = state.ledger
-  frag.append(buildKpiGrid(l))
+  const hiddenSet = new Set<SectionId>(state.hiddenSections)
+  const hasLowerPeriodHost = !hiddenSet.has('analytics') || !hiddenSet.has('table')
+  let tableHost: HTMLDivElement | null = null
+  let visibleSections = 0
 
-  frag.append(
-    buildQuotaCard({
-      snapshot: state.quota,
-      accountStatus: state.accountStatus,
-      wakeupState: state.wakeupState,
-      config: state.config,
-      loading: state.quotaLoading,
-      accountBusy: state.accountBusy,
-      accountNotice: state.accountNotice,
-      pendingGuard: state.pendingGuard,
-      confirmRemoveEmail: state.confirmRemoveEmail,
-      isOpen: state.quotaOpen,
-      showUsed: state.quotaShowUsed,
-      show3p: state.quotaShow3p,
-      onToggleOpen: () => {
-        state.quotaOpen = !state.quotaOpen
-        savePrefs()
-        render()
-      },
-      onToggleMode: () => {
-        state.quotaShowUsed = !state.quotaShowUsed
-        savePrefs()
-        render()
-      },
-      onToggle3p: () => {
-        state.quotaShow3p = !state.quotaShow3p
-        savePrefs()
-        render()
-      },
-      onToggleWakeup: () => void handleToggleWakeup(),
-      onTriggerWakeup: (email, stopProcesses) => void handleTriggerWakeup(email, Boolean(stopProcesses)),
-      onRefresh: () => {
-        void fetchQuota(true)
-        void fetchAccountStatus(false)
-      },
-      onSaveCurrent: () => void handleSaveCurrentAccount(),
-      onSwitchAccount: (email, stopProcesses) => void handleSwitchAccount(email, Boolean(stopProcesses)),
-      onPrepareLogin: (stopProcesses) => void handlePrepareLogin(Boolean(stopProcesses)),
-      onRemoveProfile: (email) => void handleRemoveProfile(email),
-      onSetConfirmRemove: (email) => {
-        state.confirmRemoveEmail = email
-        render()
-      },
-      onDismissNotice: () => {
-        state.accountNotice = null
-        render()
-      },
-      onRecheckProcesses: () => {
-        void fetchAccountStatus(false).then(() => {
-          if (state.accountStatus && state.accountStatus.runningProcesses.length === 0) {
-            showToast('相关进程已全部关闭，可以直接切换')
-          } else if (state.pendingGuard && state.accountStatus) {
-            state.pendingGuard = {
-              ...state.pendingGuard,
-              processes: state.accountStatus.runningProcesses,
-            }
+  for (const sectionId of state.sectionOrder) {
+    if (hiddenSet.has(sectionId)) continue
+    visibleSections++
+
+    if (sectionId === 'kpi') {
+      if (!hasLowerPeriodHost) {
+        const pBar = document.createElement('div')
+        pBar.className = 'kpi-period-bar'
+        pBar.append(buildPeriodSegs(false))
+        frag.append(pBar)
+        const rb = buildRangeBar()
+        if (rb) frag.append(rb)
+      }
+      frag.append(buildKpiGrid(l))
+    } else if (sectionId === 'quota') {
+      frag.append(
+        buildQuotaCard({
+          snapshot: state.quota,
+          accountStatus: state.accountStatus,
+          wakeupState: state.wakeupState,
+          totals: l.totals,
+          series: l.series,
+          config: state.config,
+          loading: state.quotaLoading,
+          accountBusy: state.accountBusy,
+          accountNotice: state.accountNotice,
+          pendingGuard: state.pendingGuard,
+          confirmRemoveEmail: state.confirmRemoveEmail,
+          isOpen: state.quotaOpen,
+          showUsed: state.quotaShowUsed,
+          show3p: state.quotaShow3p,
+          onToggleOpen: () => {
+            state.quotaOpen = !state.quotaOpen
+            savePrefs()
             render()
+          },
+          onToggleMode: () => {
+            state.quotaShowUsed = !state.quotaShowUsed
+            savePrefs()
+            render()
+          },
+          onToggle3p: () => {
+            state.quotaShow3p = !state.quotaShow3p
+            savePrefs()
+            render()
+          },
+          onToggleWakeup: () => void handleToggleWakeup(),
+          onTriggerWakeup: (email, stopProcesses) => void handleTriggerWakeup(email, Boolean(stopProcesses)),
+          onRespondWakeup: (action) => void handleRespondWakeup(action),
+          onRefresh: () => {
+            void fetchQuota(true)
+            void fetchAccountStatus(false)
+          },
+          onSaveCurrent: () => void handleSaveCurrentAccount(),
+          onSwitchAccount: (email, stopProcesses) => void handleSwitchAccount(email, Boolean(stopProcesses)),
+          onPrepareLogin: (stopProcesses) => void handlePrepareLogin(Boolean(stopProcesses)),
+          onRemoveProfile: (email) => void handleRemoveProfile(email),
+          onSetConfirmRemove: (email) => {
+            state.confirmRemoveEmail = email
+            render()
+          },
+          onDismissNotice: () => {
+            state.accountNotice = null
+            render()
+          },
+          onRecheckProcesses: () => {
+            void fetchAccountStatus(true).then(() => {
+              if (state.accountStatus && state.accountStatus.runningProcesses.length === 0) {
+                showToast('相关进程已全部关闭，可以直接切换')
+              } else if (state.pendingGuard && state.accountStatus) {
+                state.pendingGuard = {
+                  ...state.pendingGuard,
+                  processes: state.accountStatus.runningProcesses,
+                }
+                render()
+              }
+            })
+          },
+          onCancelGuard: () => {
+            state.pendingGuard = null
+            render()
+          },
+        }),
+      )
+    } else if (sectionId === 'cycles') {
+      frag.append(
+        buildCyclesCard({
+          data: state.accountCycles,
+          isOpen: state.cyclesOpen,
+          onlyPast: state.cyclesOnlyPast,
+          metric: state.cyclesMetric,
+          viewMode: state.cyclesViewMode,
+          range: state.cyclesRange,
+          focusedAccount: state.cyclesAccount,
+          config: state.config,
+          onToggleOpen: () => {
+            state.cyclesOpen = !state.cyclesOpen
+            savePrefs()
+            render()
+          },
+          onChangeOnlyPast: (onlyPast) => {
+            state.cyclesOnlyPast = onlyPast
+            savePrefs()
+            render()
+          },
+          onChangeMetric: (m) => {
+            state.cyclesMetric = m
+            savePrefs()
+            render()
+          },
+          onChangeViewMode: (mode) => {
+            state.cyclesViewMode = mode
+            savePrefs()
+            render()
+          },
+          onChangeRange: (r) => {
+            state.cyclesRange = r
+            savePrefs()
+            render()
+          },
+          onFocusAccount: (email) => {
+            state.cyclesAccount = email
+            render()
+          },
+          onPickCycle: (entry) => {
+            const toLocalIso = (ms: number) => {
+              const d = new Date(ms)
+              return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+            }
+            const fromIso = toLocalIso(entry.startAt)
+            const toIso = toLocalIso(Math.max(entry.startAt, entry.endAt - 1000))
+            state.period = `${fromIso}..${toIso}`
+            state.account = entry.email
+            state.day = ''
+            state.offset = 0
+            state.customRangeOpen = false
+            savePrefs()
+            void fetchLedger(false)
+            showToast(`已筛选 ${entry.email.split('@')[0]}（${fromIso} ~ ${toIso}）`)
+          },
+        }),
+      )
+    } else if (sectionId === 'analytics') {
+      frag.append(buildAnalyticsSection(l))
+    } else if (sectionId === 'heatmap') {
+      const heatCard = buildHeatmapCard({
+        heatmap: state.heatmap,
+        metric: state.heatmapMetric,
+        range: state.heatmapRange,
+        isOpen: state.heatmapOpen,
+        selectedDay: state.day,
+        config: state.config,
+        onToggleOpen: () => {
+          state.heatmapOpen = !state.heatmapOpen
+          savePrefs()
+          render()
+        },
+        onChangeMetric: (m) => {
+          state.heatmapMetric = m
+          savePrefs()
+          render()
+        },
+        onChangeRange: (r) => {
+          state.heatmapRange = r
+          savePrefs()
+          render()
+        },
+        onPickDay: (day) => {
+          if (state.day === day) {
+            state.day = ''
+          } else {
+            state.day = day
+            // Ensure clicked historical day falls inside active period
+            if (state.period !== 'all') {
+              state.period = 'all'
+              savePrefs()
+            }
           }
-        })
-      },
-      onCancelGuard: () => {
-        state.pendingGuard = null
-        render()
-      },
-    }),
-  )
-
-  if (l.total > 0 || l.day) {
-    frag.append(buildAnalyticsSection(l))
+          state.offset = 0
+          void fetchLedger(false)
+        },
+      })
+      if (heatCard) frag.append(heatCard)
+    } else if (sectionId === 'table') {
+      tableHost = document.createElement('div')
+      tableHost.style.display = 'flex'
+      tableHost.style.flexDirection = 'column'
+      tableHost.style.gap = '6px'
+      frag.append(tableHost)
+    }
   }
 
-  const heatCard = buildHeatmapCard({
-    heatmap: state.heatmap,
-    metric: state.heatmapMetric,
-    range: state.heatmapRange,
-    isOpen: state.heatmapOpen,
-    selectedDay: state.day,
-    config: state.config,
-    onToggleOpen: () => {
-      state.heatmapOpen = !state.heatmapOpen
+  if (visibleSections === 0) {
+    const empty = document.createElement('div')
+    empty.className = 'empty-box'
+    const strong = document.createElement('strong')
+    strong.textContent = '已隐藏所有板块'
+    const sub = document.createElement('span')
+    sub.textContent = '点击右上角布局图标可重新开启，或一键恢复默认。'
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = 'btn-primary'
+    btn.textContent = '恢复默认板块'
+    btn.onclick = () => {
+      state.sectionOrder = [...DEFAULT_SECTION_ORDER]
+      state.hiddenSections = []
       savePrefs()
+      void fetchHeatmap(false)
       render()
-    },
-    onChangeMetric: (m) => {
-      state.heatmapMetric = m
-      savePrefs()
-      render()
-    },
-    onChangeRange: (r) => {
-      state.heatmapRange = r
-      savePrefs()
-      render()
-    },
-    onPickDay: (day) => {
-      if (state.day === day) {
-        state.day = ''
-      } else {
-        state.day = day
-        // Ensure clicked historical day falls inside active period
-        if (state.period !== 'all') {
-          state.period = 'all'
-          savePrefs()
-        }
-      }
-      state.offset = 0
-      void fetchLedger(false)
-    },
-  })
-  if (heatCard) frag.append(heatCard)
-
-  const tableHost = document.createElement('div')
-  tableHost.style.display = 'flex'
-  tableHost.style.flexDirection = 'column'
-  tableHost.style.gap = '6px'
-  frag.append(tableHost)
+    }
+    empty.append(strong, sub, btn)
+    frag.append(empty)
+  }
 
   // Footer provenance line
   const foot = document.createElement('div')
@@ -1591,28 +1983,33 @@ function render(): void {
 
   app.replaceChildren(frag)
 
-  const hasFilters = Boolean(
-    state.day || state.agent || state.provider || state.account || state.model || state.status || state.q.trim(),
-  )
-  renderRequestsTable(tableHost, l, state.config, state.pending, hasFilters, state.tableOpen, {
-    onOpenRow: openRowDetail,
-    onPageChange: (nextOffset) => {
-      state.offset = nextOffset
-      void fetchLedger(false)
-    },
-    onToggleOpen: () => {
-      state.tableOpen = !state.tableOpen
-      savePrefs()
-      render()
-    },
-  })
+  if (tableHost) {
+    const hasFilters = Boolean(
+      state.day || state.agent || state.provider || state.account || state.model || state.status || state.q.trim(),
+    )
+    renderRequestsTable(tableHost, l, state.config, state.pending, hasFilters, state.tableOpen, {
+      onOpenRow: openRowDetail,
+      onPageChange: (nextOffset) => {
+        state.offset = nextOffset
+        void fetchLedger(false)
+      },
+      onToggleOpen: () => {
+        state.tableOpen = !state.tableOpen
+        savePrefs()
+        render()
+      },
+      periodControl: buildPeriodSegs(true),
+      rangeBar: hiddenSet.has('analytics') ? buildRangeBar() : null,
+    })
+  }
 }
 
 // Escape closes popovers or returns from detail view
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    if (state.themeMenuOpen || state.filterOpen) {
+    if (state.themeMenuOpen || state.layoutMenuOpen || state.filterOpen) {
       state.themeMenuOpen = false
+      state.layoutMenuOpen = false
       state.filterOpen = false
       render()
     } else if (state.selectedRow) {
@@ -1623,8 +2020,9 @@ document.addEventListener('keydown', (e) => {
 })
 
 document.addEventListener('click', () => {
-  if (state.themeMenuOpen || state.filterOpen) {
+  if (state.themeMenuOpen || state.layoutMenuOpen || state.filterOpen) {
     state.themeMenuOpen = false
+    state.layoutMenuOpen = false
     state.filterOpen = false
     render()
   }
@@ -1658,9 +2056,22 @@ async function boot(): Promise<void> {
       if (p.heatmapRange === '3m' || p.heatmapRange === '6m' || p.heatmapRange === '1y') {
         state.heatmapRange = p.heatmapRange
       }
+      if (typeof p.cyclesOpen === 'boolean') state.cyclesOpen = p.cyclesOpen
+      if (typeof p.cyclesOnlyPast === 'boolean') state.cyclesOnlyPast = p.cyclesOnlyPast
+      if (p.cyclesMetric === 'tokens' || p.cyclesMetric === 'calls' || p.cyclesMetric === 'cost') {
+        state.cyclesMetric = p.cyclesMetric
+      }
+      if (p.cyclesViewMode === 'absolute' || p.cyclesViewMode === 'pct') {
+        state.cyclesViewMode = p.cyclesViewMode
+      }
+      if (p.cyclesRange === '8w' || p.cyclesRange === '24w' || p.cyclesRange === 'all') {
+        state.cyclesRange = p.cyclesRange
+      }
       if (typeof p.analyticsOpen === 'boolean') state.analyticsOpen = p.analyticsOpen
       if (typeof p.tableOpen === 'boolean') state.tableOpen = p.tableOpen
       if (typeof p.autoRefresh === 'boolean') state.autoRefresh = p.autoRefresh
+      if (Array.isArray(p.sectionOrder)) state.sectionOrder = normalizeSectionOrder(p.sectionOrder)
+      if (Array.isArray(p.hiddenSections)) state.hiddenSections = normalizeHiddenSections(p.hiddenSections)
     }
     applyThemeAccent(state.themeAccent)
   } catch {
@@ -1672,11 +2083,13 @@ async function boot(): Promise<void> {
     if (!state.selectedRow) {
       void fetchLedger(true)
       void fetchHeatmap(true)
+      void fetchAccountCycles()
     }
   })
 
   window.orca.plugin.on('quota.updated', (snap) => {
     state.quota = snap
+    void fetchAccountCycles()
     if (!state.selectedRow) {
       render()
     }
@@ -1689,8 +2102,15 @@ async function boot(): Promise<void> {
     }
   })
 
+  let lastNotifiedConfirmAt = 0
   window.orca.plugin.on('wakeup.updated', (wk) => {
     state.wakeupState = wk
+    const pc = wk.pendingConfirmation
+    if (pc && pc.createdAt !== lastNotifiedConfirmAt) {
+      lastNotifiedConfirmAt = pc.createdAt
+      const shortName = pc.email.split('@')[0]
+      showToast(`将在 60s 后单向切至 ${shortName} 唤醒 7d，若正在使用可推迟或跳过`, true)
+    }
     if (!state.selectedRow) {
       render()
     }
@@ -1732,7 +2152,6 @@ async function boot(): Promise<void> {
   void fetchQuota(false)
   void fetchWakeupStatus()
   void fetchAccountStatus(false)
-  void fetchHeatmap(true)
   await fetchLedger(false)
 }
 

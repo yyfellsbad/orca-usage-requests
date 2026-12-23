@@ -1,4 +1,8 @@
 import type {
+  AccountCycleEntry,
+  AccountCycleGroup,
+  AccountCyclesResponse,
+  AgyCycleAnchor,
   AgyProfileQuotaCache,
   AgyProfileWeeklyUsage,
   HeatmapDay,
@@ -24,6 +28,10 @@ const DAY_MS = 86_400_000
 const WEEK_MS = 7 * DAY_MS
 const HOUR_MS = 3_600_000
 
+const QUARTER_HOUR_MS = 900_000
+const MAX_TZ_BUCKET_CACHE = 8192
+const MAX_MIDNIGHT_CACHE = 1024
+
 interface ZonedParts {
   year: number
   month: number
@@ -33,10 +41,23 @@ interface ZonedParts {
   hourKey: string
 }
 
+interface TzHelper {
+  tz: string
+  fmt: Intl.DateTimeFormat
+  buckets: Map<number, ZonedParts>
+  midnights: Map<string, number>
+}
+
+const tzHelperCache = new Map<string, TzHelper>()
+const validTzNames = new Map<string, string>()
+
 function safeTimezone(tz?: string): string {
   if (tz) {
+    const cached = validTzNames.get(tz)
+    if (cached) return cached
     try {
       new Intl.DateTimeFormat('en-US', { timeZone: tz })
+      validTzNames.set(tz, tz)
       return tz
     } catch {
       // fall through
@@ -45,19 +66,37 @@ function safeTimezone(tz?: string): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 }
 
-function makeFormatter(tz: string): Intl.DateTimeFormat {
-  return new Intl.DateTimeFormat('en-CA', {
-    timeZone: tz,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    hourCycle: 'h23',
-  })
+function getTzHelper(tz: string): TzHelper {
+  let helper = tzHelperCache.get(tz)
+  if (!helper) {
+    helper = {
+      tz,
+      fmt: new Intl.DateTimeFormat('en-CA', {
+        timeZone: tz,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        hourCycle: 'h23',
+      }),
+      buckets: new Map(),
+      midnights: new Map(),
+    }
+    tzHelperCache.set(tz, helper)
+  }
+  return helper
 }
 
-function getZonedParts(ts: number, fmt: Intl.DateTimeFormat): ZonedParts {
-  const parts = fmt.formatToParts(new Date(ts))
+/**
+ * Resolves local calendar parts for `ts` in `tz`, cached by 15-minute UTC slots
+ * (exact for every IANA timezone including +05:30 / +05:45 and DST transitions).
+ */
+function getZonedParts(ts: number, helper: TzHelper): ZonedParts {
+  const bucket = Math.floor(ts / QUARTER_HOUR_MS)
+  const hit = helper.buckets.get(bucket)
+  if (hit) return hit
+
+  const parts = helper.fmt.formatToParts(new Date(ts))
   let year = 1970
   let month = 1
   let day = 1
@@ -72,22 +111,29 @@ function getZonedParts(ts: number, fmt: Intl.DateTimeFormat): ZonedParts {
   const dd = String(day).padStart(2, '0')
   const hh = String(hour).padStart(2, '0')
   const dayKey = `${year}-${mm}-${dd}`
-  return { year, month, day, hour, dayKey, hourKey: `${dayKey}T${hh}` }
+  const res: ZonedParts = { year, month, day, hour, dayKey, hourKey: `${dayKey}T${hh}` }
+  if (helper.buckets.size >= MAX_TZ_BUCKET_CACHE) helper.buckets.clear()
+  helper.buckets.set(bucket, res)
+  return res
 }
 
 /** Finds the UTC epoch ms corresponding to midnight 00:00 of `dayKey` (YYYY-MM-DD) in `tz`. */
-function zonedMidnightMs(dayKey: string, fmt: Intl.DateTimeFormat): number {
+function zonedMidnightMs(dayKey: string, helper: TzHelper): number {
+  const hit = helper.midnights.get(dayKey)
+  if (hit !== undefined) return hit
   const [y, m, d] = dayKey.split('-').map(Number)
   let guess = Date.UTC(y, m - 1, d, 0, 0, 0)
-  // Two Newton-like refinement iterations handle any timezone offset & DST cleanly
+  // Three Newton-like refinement iterations handle any timezone offset & DST cleanly
   for (let i = 0; i < 3; i++) {
-    const p = getZonedParts(guess, fmt)
+    const p = getZonedParts(guess, helper)
     const targetUtc = Date.UTC(y, m - 1, d, 0, 0, 0)
     const actualUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, 0, 0)
     const diff = targetUtc - actualUtc
     if (diff === 0) break
     guess += diff
   }
+  if (helper.midnights.size >= MAX_MIDNIGHT_CACHE) helper.midnights.clear()
+  helper.midnights.set(dayKey, guess)
   return guess
 }
 
@@ -126,7 +172,7 @@ export function resolvePeriodWindow(
   nowMs: number,
   allRecords: readonly UsageRecord[],
 ): PeriodWindow {
-  const fmt = makeFormatter(tz)
+  const fmt = getTzHelper(tz)
   const today = getZonedParts(nowMs, fmt)
   const period = (periodRaw || 'today').trim()
 
@@ -389,7 +435,7 @@ function emptyCell(): SeriesCell {
   return { calls: 0, errors: 0, tokens: 0, cost: 0, ttft_ms: 0, timed: 0, decode_out: 0, decode_ms: 0, decode_n: 0, tps: 0 }
 }
 
-function buildSeries(rows: readonly UsageRecord[], win: PeriodWindow, fmt: Intl.DateTimeFormat): SeriesPoint[] {
+function buildSeries(rows: readonly UsageRecord[], win: PeriodWindow, fmt: TzHelper): SeriesPoint[] {
   const bySlot = new Map<string, SeriesPoint>()
   const points: SeriesPoint[] = win.slots.map((s) => {
     const pt: SeriesPoint = {
@@ -551,8 +597,9 @@ function buildSpeeds(rows: readonly UsageRecord[]): { speeds: ModelSpeedItem[]; 
 function matchesFilter(
   r: UsageRecord,
   query: LedgerQuery,
-  fmt: Intl.DateTimeFormat,
+  fmt: TzHelper,
   omit?: SplitDimension | 'day',
+  qLower?: string,
 ): boolean {
   if (omit !== 'day' && query.day) {
     const dk = getZonedParts(r.ts, fmt).dayKey
@@ -570,12 +617,18 @@ function matchesFilter(
   }
   if (query.status === 'failed' && !r.failed) return false
   if (query.status === 'retried') return false // local session logs do not record gateway retries
-  if (query.q && query.q.trim()) {
-    const needle = query.q.trim().toLowerCase()
+  if (qLower) {
     const hay = `${r.model} ${r.served} ${r.req} ${r.agent} ${r.agentName} ${r.providerName} ${r.account || ''} ${r.session} ${r.err || ''}`.toLowerCase()
-    if (!hay.includes(needle)) return false
+    if (!hay.includes(qLower)) return false
   }
   return true
+}
+
+function hasFilterForDim(query: LedgerQuery, dim: SplitDimension): boolean {
+  if (dim === 'agent') return Boolean(query.agent)
+  if (dim === 'provider') return Boolean(query.provider)
+  if (dim === 'account') return Boolean(query.account)
+  return Boolean(query.model)
 }
 
 function collectOptions(
@@ -600,23 +653,34 @@ export function queryLedger(
   nowMs = Date.now(),
 ): LedgerResponse {
   const tz = safeTimezone(query.tz)
-  const fmt = makeFormatter(tz)
+  const fmt = getTzHelper(tz)
+  const qLower = query.q ? query.q.trim().toLowerCase() : ''
   const win = resolvePeriodWindow(query.period || 'today', tz, nowMs, allRecords)
 
   // Step 1: Slice to period window
   const inPeriod = allRecords.filter((r) => r.ts >= win.startMs && r.ts <= win.endMs)
 
   // Step 2: Filter rows (with and without day filter for chart series)
-  const filteredWithoutDay = inPeriod.filter((r) => matchesFilter(r, query, fmt, 'day'))
-  const filtered = query.day ? filteredWithoutDay.filter((r) => matchesFilter(r, query, fmt)) : filteredWithoutDay
+  const hasAnyNonDayFilter = Boolean(query.agent || query.provider || query.account || query.model || query.status || qLower)
+  const filteredWithoutDay = hasAnyNonDayFilter
+    ? inPeriod.filter((r) => matchesFilter(r, query, fmt, 'day', qLower))
+    : inPeriod
+  const filtered = query.day ? filteredWithoutDay.filter((r) => matchesFilter(r, query, fmt, undefined, qLower)) : filteredWithoutDay
 
   // Step 3: Build `by` (unpicked dimension stays visible to switch between options) & `chartBy`
   const by = {} as Record<SplitDimension, ShareItem[]>
   const chartBy = {} as Record<SplitDimension, ShareItem[]>
   for (const dim of DIMENSIONS) {
-    const rowsForDim = inPeriod.filter((r) => matchesFilter(r, query, fmt, dim))
-    by[dim] = buildShares(rowsForDim, dim)
-    chartBy[dim] = buildShares(filteredWithoutDay, dim)
+    const chartShares = buildShares(filteredWithoutDay, dim)
+    chartBy[dim] = chartShares
+    if (!hasFilterForDim(query, dim) && !query.day) {
+      by[dim] = chartShares
+    } else if (!hasFilterForDim(query, dim)) {
+      by[dim] = buildShares(filtered, dim)
+    } else {
+      const rowsForDim = inPeriod.filter((r) => matchesFilter(r, query, fmt, dim, qLower))
+      by[dim] = buildShares(rowsForDim, dim)
+    }
   }
 
   // Step 4: Totals, Series, Speeds, Filter dropdown options
@@ -629,8 +693,9 @@ export function queryLedger(
   const accounts = collectOptions(inPeriod, (r) =>
     r.account ? { id: r.account, name: r.account } : { id: '', name: '' },
   )
+  const modelsSource = query.model ? inPeriod.filter((r) => matchesFilter(r, query, fmt, 'model', qLower)) : filtered
   const models = collectOptions(
-    inPeriod.filter((r) => matchesFilter(r, query, fmt, 'model')),
+    modelsSource,
     (r) => {
       const m = r.served || r.model
       return { id: m, name: m }
@@ -673,12 +738,14 @@ export function queryHeatmap(
   nowMs = Date.now(),
 ): HeatmapResponse {
   const tz = safeTimezone(query.tz)
-  const fmt = makeFormatter(tz)
+  const fmt = getTzHelper(tz)
+  const qLower = query.q ? query.q.trim().toLowerCase() : ''
   const to = getZonedParts(nowMs, fmt).dayKey
   const from = addDaysKey(weekStartKey(to), -7 * (HEATMAP_WEEKS - 1))
   const startMs = zonedMidnightMs(from, fmt)
   const endMs = zonedMidnightMs(addDaysKey(to, 1), fmt) - 1
 
+  const hasFilter = Boolean(query.agent || query.provider || query.account || query.model || query.status || qLower)
   const filterQuery: LedgerQuery = {
     period: 'all',
     tz,
@@ -693,7 +760,7 @@ export function queryHeatmap(
   const byDay = new Map<string, { date: string; calls: number; tokens: number; cost: number; unpriced: number }>()
   for (const r of allRecords) {
     if (r.ts < startMs || r.ts > endMs) continue
-    if (!matchesFilter(r, filterQuery, fmt, 'day')) continue
+    if (hasFilter && !matchesFilter(r, filterQuery, fmt, 'day', qLower)) continue
     const dayKey = getZonedParts(r.ts, fmt).dayKey
     if (dayKey < from || dayKey > to) continue
     let d = byDay.get(dayKey)
@@ -733,9 +800,34 @@ export function filterMatchingRecords(
   nowMs = Date.now(),
 ): UsageRecord[] {
   const tz = safeTimezone(query.tz)
-  const fmt = makeFormatter(tz)
+  const fmt = getTzHelper(tz)
+  const qLower = query.q ? query.q.trim().toLowerCase() : ''
   const win = resolvePeriodWindow(query.period || 'today', tz, nowMs, allRecords)
-  return allRecords.filter((r) => r.ts >= win.startMs && r.ts <= win.endMs && matchesFilter(r, query, fmt))
+  return allRecords.filter((r) => r.ts >= win.startMs && r.ts <= win.endMs && matchesFilter(r, query, fmt, undefined, qLower))
+}
+
+/** Lightweight O(n_today) summary for the status bar (avoids full ledger/series/speeds computation). */
+export function computeTodaySummary(
+  allRecords: readonly UsageRecord[],
+  tz?: string,
+  nowMs = Date.now(),
+): { calls: number; tokens: number; cost: number; errors: number } {
+  const helper = getTzHelper(safeTimezone(tz))
+  const startMs = zonedMidnightMs(getZonedParts(nowMs, helper).dayKey, helper)
+  const endMs = nowMs + 1000
+  let calls = 0
+  let tokens = 0
+  let cost = 0
+  let errors = 0
+  for (const r of allRecords) {
+    if (r.ts < startMs) break // records are sorted newest-first
+    if (r.ts > endMs) continue
+    calls++
+    if (r.failed) errors++
+    tokens += r.in + r.out + r.cache_read + r.cache_write
+    if (r.priced) cost += r.cost
+  }
+  return { calls, tokens, cost, errors }
 }
 
 /**
@@ -765,23 +857,31 @@ export function computeAccountWeeklyUsage(
   let input7d = 0
   let output7d = 0
   let cache7d = 0
+  let cacheRead7d = 0
+  let cachePrompt7d = 0
   let calls7d = 0
   let cost7d = 0
   let cycleTokens = 0
   let cycleInput = 0
   let cycleOutput = 0
   let cycleCache = 0
+  let cycleCacheRead = 0
+  let cycleCachePrompt = 0
   let cycleCalls = 0
   let cycleCost = 0
 
   for (const r of allRecords) {
     if (!r.account || r.account !== norm) continue
     const tok = r.in + r.out + r.cache_read + r.cache_write
+    const promptKnown = r.cache_unknown ? 0 : r.in + r.cache_read + r.cache_write
+    const cacheReadKnown = r.cache_unknown ? 0 : r.cache_read
     if (r.ts >= cutoff7d && r.ts <= nowMs) {
       tokens7d += tok
       input7d += r.in
       output7d += r.out
       cache7d += r.cache_read + r.cache_write
+      cacheRead7d += cacheReadKnown
+      cachePrompt7d += promptKnown
       calls7d += 1
       if (r.priced) cost7d += r.cost
     }
@@ -790,6 +890,8 @@ export function computeAccountWeeklyUsage(
       cycleInput += r.in
       cycleOutput += r.out
       cycleCache += r.cache_read + r.cache_write
+      cycleCacheRead += cacheReadKnown
+      cycleCachePrompt += promptKnown
       cycleCalls += 1
       if (r.priced) cycleCost += r.cost
     }
@@ -800,6 +902,9 @@ export function computeAccountWeeklyUsage(
     input7d,
     output7d,
     cache7d,
+    cacheRead7d,
+    cachePrompt7d,
+    cacheHitRate7d: cachePrompt7d > 0 ? Number((cacheRead7d / cachePrompt7d).toFixed(4)) : null,
     calls7d,
     cost7d: Number(cost7d.toFixed(6)),
   }
@@ -808,9 +913,266 @@ export function computeAccountWeeklyUsage(
     res.cycleInput = cycleInput
     res.cycleOutput = cycleOutput
     res.cycleCache = cycleCache
+    res.cycleCacheRead = cycleCacheRead
+    res.cycleCachePrompt = cycleCachePrompt
+    res.cycleCacheHitRate = cycleCachePrompt > 0 ? Number((cycleCacheRead / cycleCachePrompt).toFixed(4)) : null
     res.cycleCalls = cycleCalls
     res.cycleCost = Number(cycleCost.toFixed(6))
     res.cycleStartAt = cycleStartAt
   }
   return res
+}
+
+const CYCLE_ANCHOR_MERGE_MS = 10 * 60 * 1000 // ±10 min clock/server jitter tolerance
+const MAX_CYCLE_ANCHORS_PER_ACCOUNT = 52
+
+/**
+ * Inserts or updates an exact observed 7-day quota cycle anchor for an account.
+ * Returns a new sorted array (newest-first) capped at 52 cycles (~1 year).
+ */
+export function upsertCycleAnchor(
+  existing: readonly AgyCycleAnchor[] | undefined,
+  resetsAt: number,
+  usedPercent?: number,
+  remainingPercent?: number,
+  observedAt = Date.now(),
+): AgyCycleAnchor[] {
+  if (!Number.isFinite(resetsAt) || resetsAt <= WEEK_MS) return existing ? [...existing] : []
+  const startAt = resetsAt - WEEK_MS
+  const list = existing ? existing.map((a) => ({ ...a })) : []
+  const hit = list.find((a) => Math.abs(a.endAt - resetsAt) <= CYCLE_ANCHOR_MERGE_MS)
+  if (hit) {
+    // Keep the most recent endAt & peak/latest quota reading
+    hit.endAt = resetsAt
+    hit.startAt = startAt
+    if (typeof usedPercent === 'number' && Number.isFinite(usedPercent)) {
+      hit.usedPercent = hit.usedPercent !== undefined ? Math.max(hit.usedPercent, usedPercent) : usedPercent
+    }
+    if (typeof remainingPercent === 'number' && Number.isFinite(remainingPercent)) {
+      hit.remainingPercent =
+        hit.remainingPercent !== undefined ? Math.min(hit.remainingPercent, remainingPercent) : remainingPercent
+    }
+    hit.observedAt = Math.max(hit.observedAt, observedAt)
+  } else {
+    const entry: AgyCycleAnchor = { startAt, endAt: resetsAt, observedAt }
+    if (typeof usedPercent === 'number' && Number.isFinite(usedPercent)) entry.usedPercent = usedPercent
+    if (typeof remainingPercent === 'number' && Number.isFinite(remainingPercent)) {
+      entry.remainingPercent = remainingPercent
+    }
+    list.push(entry)
+  }
+  list.sort((a, b) => b.endAt - a.endAt)
+  return list.slice(0, MAX_CYCLE_ANCHORS_PER_ACCOUNT)
+}
+
+/**
+ * Computes per-account 7-day quota cycle history combining:
+ * 1. Exact persisted/live `resetsAt` cycle windows (`estimated: false`), and
+ * 2. Retroactively stepped 7-day windows (`estimated: true`) covering older logs prior to the
+ *    earliest observed anchor so historical cycles are immediately visible on day 1.
+ */
+export function computeAccountCycleHistory(
+  allRecords: readonly UsageRecord[],
+  accountQuotas: Record<string, AgyProfileQuotaCache>,
+  persistedAnchors: Record<string, readonly AgyCycleAnchor[]>,
+  nowMs = Date.now(),
+): AccountCyclesResponse {
+  // Group records by normalized account email
+  const recsByEmail = new Map<string, UsageRecord[]>()
+  for (const r of allRecords) {
+    if (!r.account) continue
+    const e = r.account.trim().toLowerCase()
+    if (!e) continue
+    let arr = recsByEmail.get(e)
+    if (!arr) {
+      arr = []
+      recsByEmail.set(e, arr)
+    }
+    arr.push(r)
+  }
+
+  const allEmails = new Set<string>([
+    ...recsByEmail.keys(),
+    ...Object.keys(accountQuotas).map((k) => k.trim().toLowerCase()),
+    ...Object.keys(persistedAnchors).map((k) => k.trim().toLowerCase()),
+  ])
+
+  const groups: AccountCycleGroup[] = []
+
+  for (const email of allEmails) {
+    if (!email) continue
+    const acctRecs = recsByEmail.get(email) || []
+
+    // Merge persisted anchors + current live weekly quota cache anchor
+    let exact: AgyCycleAnchor[] = (persistedAnchors[email] || []).map((a) => ({ ...a }))
+    const qCache = accountQuotas[email]
+    const weeklyBucket = qCache?.buckets?.find(
+      (b) => !/claude|gpt|3p/i.test(b.group) && !b.id.startsWith('3p-') && (b.window === 'weekly' || b.id === 'gemini-weekly'),
+    )
+    if (weeklyBucket?.resetsAt && weeklyBucket.resetsAt > WEEK_MS) {
+      exact = upsertCycleAnchor(
+        exact,
+        weeklyBucket.resetsAt,
+        weeklyBucket.usedPercent,
+        weeklyBucket.remainingPercent,
+        qCache?.updatedAt || nowMs,
+      )
+    }
+
+    // Build candidate windows: exact observed anchors first
+    interface WinSpec {
+      startAt: number
+      endAt: number
+      estimated: boolean
+      usedPercent?: number
+      remainingPercent?: number
+    }
+    const windows: WinSpec[] = exact.map((a) => ({
+      startAt: a.startAt,
+      endAt: a.endAt,
+      estimated: false,
+      usedPercent: a.usedPercent,
+      remainingPercent: a.remainingPercent,
+    }))
+
+    if (acctRecs.length > 0) {
+      let minTs = Infinity
+      let maxTs = 0
+      for (const r of acctRecs) {
+        if (r.ts > 0 && r.ts < minTs) minTs = r.ts
+        if (r.ts > maxTs) maxTs = r.ts
+      }
+
+      const overlapsExact = (s: number, e: number) =>
+        windows.some((w) => !w.estimated && Math.min(w.endAt, e) - Math.max(w.startAt, s) > DAY_MS)
+
+      // Determine anchor baseline for stepping backward/forward in 7d increments
+      if (windows.length > 0) {
+        windows.sort((a, b) => a.startAt - b.startAt)
+        // Step backward before earliest exact anchor
+        let cursorEnd = windows[0].startAt
+        let guard = 0
+        while (cursorEnd > minTs && guard < 52) {
+          const cursorStart = cursorEnd - WEEK_MS
+          if (!overlapsExact(cursorStart, cursorEnd)) {
+            windows.push({ startAt: cursorStart, endAt: cursorEnd, estimated: true })
+          }
+          cursorEnd = cursorStart
+          guard++
+        }
+        // Step forward if records exist after latest exact anchor (e.g. used right after reset before /usage ran)
+        const latestEnd = Math.max(...windows.filter((w) => !w.estimated).map((w) => w.endAt))
+        let fwdStart = latestEnd
+        guard = 0
+        while (fwdStart <= maxTs && guard < 12) {
+          const fwdEnd = fwdStart + WEEK_MS
+          if (!overlapsExact(fwdStart, fwdEnd)) {
+            windows.push({ startAt: fwdStart, endAt: fwdEnd, estimated: true })
+          }
+          fwdStart = fwdEnd
+          guard++
+        }
+        // Fill any multi-week gaps between non-adjacent exact anchors
+        const exactAsc = windows.filter((w) => !w.estimated).sort((a, b) => a.startAt - b.startAt)
+        for (let i = 0; i < exactAsc.length - 1; i++) {
+          let gapEnd = exactAsc[i + 1].startAt
+          let gapGuard = 0
+          while (gapEnd - exactAsc[i].endAt > DAY_MS && gapGuard < 52) {
+            const gapStart = Math.max(exactAsc[i].endAt, gapEnd - WEEK_MS)
+            if (!overlapsExact(gapStart, gapEnd)) {
+              windows.push({ startAt: gapStart, endAt: gapEnd, estimated: true })
+            }
+            gapEnd = gapStart
+            gapGuard++
+          }
+        }
+      } else if (minTs < Infinity) {
+        // Account has logs but no observed resetsAt yet: step backward in 7d buckets ending at today+Slack
+        let cursorEnd = Math.max(nowMs, maxTs + 1)
+        let guard = 0
+        while (cursorEnd > minTs && guard < 52) {
+          const cursorStart = cursorEnd - WEEK_MS
+          windows.push({ startAt: cursorStart, endAt: cursorEnd, estimated: true })
+          cursorEnd = cursorStart
+          guard++
+        }
+      }
+    }
+
+    // Sort windows newest-first and aggregate matching records
+    windows.sort((a, b) => b.endAt - a.endAt)
+    const cycles: AccountCycleEntry[] = []
+    let totalTokens = 0
+    let totalCalls = 0
+    let totalCost = 0
+
+    // Assign each record to its first (newest) containing window to prevent boundary double-counting
+    const stats = windows.map(() => ({ tokens: 0, input: 0, output: 0, cache: 0, calls: 0, errors: 0, cost: 0 }))
+    for (const r of acctRecs) {
+      for (let i = 0; i < windows.length; i++) {
+        const w = windows[i]
+        if (r.ts >= w.startAt && r.ts < w.endAt) {
+          const st = stats[i]
+          const tok = r.in + r.out + r.cache_read + r.cache_write
+          st.tokens += tok
+          st.input += r.in
+          st.output += r.out
+          st.cache += r.cache_read + r.cache_write
+          st.calls += 1
+          if (r.failed) st.errors += 1
+          if (r.priced) st.cost += r.cost
+          break
+        }
+      }
+    }
+
+    for (let i = 0; i < windows.length; i++) {
+      const w = windows[i]
+      const st = stats[i]
+      const isCurrent = nowMs >= w.startAt && nowMs < w.endAt
+      // Skip empty estimated windows (keep exact observed cycles and current cycle even if 0 calls)
+      if (w.estimated && st.calls === 0) continue
+      const entry: AccountCycleEntry = {
+        id: `${email}:${w.startAt}-${w.endAt}`,
+        email,
+        startAt: w.startAt,
+        endAt: w.endAt,
+        current: isCurrent,
+        estimated: w.estimated,
+        tokens: st.tokens,
+        input: st.input,
+        output: st.output,
+        cache: st.cache,
+        calls: st.calls,
+        errors: st.errors,
+        cost: Number(st.cost.toFixed(6)),
+      }
+      if (w.usedPercent !== undefined) entry.usedPercent = w.usedPercent
+      if (w.remainingPercent !== undefined) entry.remainingPercent = w.remainingPercent
+      cycles.push(entry)
+      totalTokens += st.tokens
+      totalCalls += st.calls
+      totalCost += st.cost
+    }
+
+    if (cycles.length === 0) continue
+    groups.push({
+      email,
+      totalTokens,
+      totalCalls,
+      totalCost: Number(totalCost.toFixed(6)),
+      cycles,
+    })
+  }
+
+  groups.sort((a, b) => {
+    const aLatest = a.cycles[0]?.endAt || 0
+    const bLatest = b.cycles[0]?.endAt || 0
+    return bLatest - aLatest || b.totalTokens - a.totalTokens
+  })
+
+  return {
+    accounts: groups,
+    updatedAt: nowMs,
+  }
 }

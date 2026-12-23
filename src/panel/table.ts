@@ -7,6 +7,8 @@ export interface TableCallbacks {
   onOpenRow: (row: UsageRecord) => void
   onPageChange: (nextOffset: number) => void
   onToggleOpen: () => void
+  periodControl?: HTMLElement | null
+  rangeBar?: HTMLElement | null
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -52,10 +54,20 @@ export function renderRequestsTable(
   toggle.append(el('span', '', `请求明细 (${fmtExact(ledger.total)})`))
   toggle.onclick = () => cb.onToggleOpen()
 
-  const headRight = el('span', 'faint num', isOpen ? '点击行查看详情' : `${fmtCompact(t.input + t.output + t.cache_read + t.cache_write)} tok · 已折叠`)
-  headRight.style.fontSize = '10.5px'
-  head.append(toggle, headRight)
+  if (cb.periodControl) {
+    head.append(toggle, cb.periodControl)
+  } else {
+    const headRight = el('span', 'faint num', isOpen ? '点击行查看详情' : `${fmtCompact(t.input + t.output + t.cache_read + t.cache_write)} tok · 已折叠`)
+    headRight.style.fontSize = '10.5px'
+    head.append(toggle, headRight)
+  }
   card.append(head)
+
+  if (cb.rangeBar) {
+    const rbWrap = el('div', 'section-range-wrap')
+    rbWrap.append(cb.rangeBar)
+    card.append(rbWrap)
+  }
 
   if (!isOpen) {
     container.append(card)

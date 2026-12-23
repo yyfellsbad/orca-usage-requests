@@ -243,7 +243,7 @@ export function priceCall(call: ParsedCall): UsageRecord {
     }
   }
 
-  return {
+  const rec: UsageRecord = {
     id: call.id,
     t: call.t,
     ts: call.ts,
@@ -251,40 +251,41 @@ export function priceCall(call: ParsedCall): UsageRecord {
     agentName: call.agentName,
     provider: call.provider,
     providerName: call.providerName,
-    account: call.account,
     req: call.req,
     model: call.model,
     served: call.served,
-    swapped: call.swapped,
-    effort: call.effort,
-    tier: call.tier,
     in: call.in,
     out: call.out,
     cache_read: call.cache_read,
     cache_write: call.cache_write,
-    cache_write_5m: call.cache_write_5m,
-    cache_write_1h: call.cache_write_1h,
-    cache_unknown: call.cache_unknown,
     reasoning: call.reasoning,
     cost,
     priced,
-    pricing_model: pricingModel,
     ms: call.ms,
-    approx_ms: call.approx_ms,
     ttft_ms: call.ttft_ms,
-    first_text_ms: call.first_text_ms,
-    first_reasoning_ms: call.first_reasoning_ms,
     status: call.status,
     failed: call.failed,
-    canceled: call.canceled,
-    err: call.err,
-    err_type: call.err_type,
-    stop: call.stop,
     session: call.session,
-    rid: call.rid,
-    cwd: call.cwd,
-    sourceFile: call.sourceFile,
     source: 'log',
-    subagent: call.subagent,
   }
+  if (call.account) rec.account = call.account
+  if (call.swapped) rec.swapped = call.swapped
+  if (call.effort) rec.effort = call.effort
+  if (call.tier) rec.tier = call.tier
+  if (call.cache_write_5m) rec.cache_write_5m = call.cache_write_5m
+  if (call.cache_write_1h) rec.cache_write_1h = call.cache_write_1h
+  if (call.cache_unknown) rec.cache_unknown = call.cache_unknown
+  if (pricingModel) rec.pricing_model = pricingModel
+  if (call.approx_ms) rec.approx_ms = call.approx_ms
+  if (call.first_text_ms) rec.first_text_ms = call.first_text_ms
+  if (call.first_reasoning_ms) rec.first_reasoning_ms = call.first_reasoning_ms
+  if (call.canceled) rec.canceled = call.canceled
+  if (call.err) rec.err = call.err
+  if (call.err_type) rec.err_type = call.err_type
+  if (call.stop) rec.stop = call.stop
+  if (call.rid) rec.rid = call.rid
+  if (call.cwd) rec.cwd = call.cwd
+  if (call.sourceFile) rec.sourceFile = call.sourceFile
+  if (call.subagent) rec.subagent = call.subagent
+  return rec
 }

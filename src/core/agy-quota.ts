@@ -8,6 +8,7 @@ import type {
   AgyQuotaBucket,
   AgyQuotaGroup,
   AgyQuotaReading,
+  AgySavedProfile,
 } from '../protocol.ts'
 
 const USAGE_ARGS = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '20s']
@@ -75,6 +76,202 @@ export function profileNeedsWeeklyWakeup(cache: AgyProfileQuotaCache | undefined
   if (!weekly) return false
   if (weekly.resetsAt === null && weekly.remainingPercent >= 100) return true
   return weekly.resetsAt !== null && weekly.resetsAt <= now
+}
+
+/**
+ * Detects an unexpected external early reset on the active account (e.g. Google promotional/mid-week
+ * reset before the previously recorded weekly `resetsAt`), transitioning from a ticking or partially
+ * used bucket to a fresh unstarted `100% / resetsAt=null` state.
+ */
+export function detectExternalWeeklyReset(
+  prev: AgyQuotaReading | null,
+  next: AgyQuotaReading | null,
+  now = Date.now(),
+): boolean {
+  const nextW = findGeminiWeeklyBucket(next)
+  if (!nextW || nextW.resetsAt !== null || nextW.remainingPercent < 100) return false
+  const prevW = findGeminiWeeklyBucket(prev)
+  if (!prevW) return false
+  if (prevW.remainingPercent < 100) return true
+  return prevW.resetsAt !== null && prevW.resetsAt > now + 10 * 60_000
+}
+
+export interface WeeklyWakeupPlanInput {
+  now: number
+  activeEmail: string | null
+  activeReading: AgyQuotaReading | null
+  profiles: readonly AgySavedProfile[]
+  accountQuotas: Readonly<Record<string, AgyProfileQuotaCache>>
+  attemptByEmail: Readonly<Record<string, number>>
+  lastAutoSwitchAt: number
+  pendingExternalCheckEmails?: readonly string[]
+  snoozeUntilByEmail?: Readonly<Record<string, number>>
+  afterResetDelayMs?: number
+  activeCooldownMs?: number
+  crossAccountCooldownMs?: number
+  globalSwitchCooldownMs?: number
+}
+
+export interface WeeklyWakeupPlan {
+  email: string
+  isCrossAccount: boolean
+  dueNow: boolean
+  runAt: number
+  reason: 'unstarted' | 'expired' | 'scheduled' | 'external_reset_check'
+  resetsAt: number | null
+}
+
+/**
+ * Plans the single earliest upcoming 7d auto-wakeup across the active account and all other
+ * Orca-managed accounts (`orcaManaged: true`), strictly enforcing:
+ * - One-way low-frequency switching (never polls inactive accounts; only switches when a cached
+ *   7d timer actually expires, is cached unstarted, or an external reset event was observed)
+ * - Global cross-account switch cooldown (default 4h) and per-account cooldown (default 6h)
+ */
+export function planNextWeeklyWakeup(input: WeeklyWakeupPlanInput): WeeklyWakeupPlan | null {
+  const {
+    now,
+    activeReading,
+    profiles,
+    accountQuotas,
+    attemptByEmail,
+    lastAutoSwitchAt,
+    pendingExternalCheckEmails = [],
+    snoozeUntilByEmail = {},
+    afterResetDelayMs = 90_000,
+    activeCooldownMs = 60 * 60 * 1000,
+    crossAccountCooldownMs = 6 * 60 * 60 * 1000,
+    globalSwitchCooldownMs = 4 * 60 * 60 * 1000,
+  } = input
+
+  const activeNorm = input.activeEmail?.trim().toLowerCase() || ''
+  const pendingExtSet = new Set(pendingExternalCheckEmails.map((e) => e.trim().toLowerCase()).filter(Boolean))
+  const candidates: WeeklyWakeupPlan[] = []
+
+  // 1. Active account (in-place wakeup, no switch needed)
+  const activeCheck = needsWeeklyWakeup(activeReading, now)
+  const activeKey = activeNorm || 'active'
+  if (activeCheck.needed) {
+    const lastAttempt = attemptByEmail[activeKey] || 0
+    const readyAt = lastAttempt > 0 ? lastAttempt + activeCooldownMs : 0
+    if (now >= readyAt) {
+      candidates.push({
+        email: activeKey,
+        isCrossAccount: false,
+        dueNow: true,
+        runAt: now + 1500,
+        reason: activeCheck.reason || 'unstarted',
+        resetsAt: activeCheck.resetsAt,
+      })
+    } else {
+      candidates.push({
+        email: activeKey,
+        isCrossAccount: false,
+        dueNow: false,
+        runAt: Math.max(now + 60_000, readyAt),
+        reason: activeCheck.reason || 'unstarted',
+        resetsAt: activeCheck.resetsAt,
+      })
+    }
+  } else if (activeCheck.resetsAt && activeCheck.resetsAt > now) {
+    candidates.push({
+      email: activeKey,
+      isCrossAccount: false,
+      dueNow: false,
+      runAt: activeCheck.resetsAt + afterResetDelayMs,
+      reason: 'scheduled',
+      resetsAt: activeCheck.resetsAt,
+    })
+  }
+
+  // 2. Inactive Orca-managed accounts (one-way switch only when genuinely due or after external reset)
+  const seen = new Set<string>(activeNorm ? [activeNorm] : [])
+  for (const p of profiles) {
+    const email = p.email?.trim().toLowerCase()
+    if (!email || seen.has(email) || !p.orcaManaged) continue
+    seen.add(email)
+
+    const cache = accountQuotas[email] || p.lastQuota
+    const weekly = cache?.buckets?.find(
+      (b) => !isThirdPartyGroupName(b.group, b.id) && (b.window === 'weekly' || b.id === 'gemini-weekly'),
+    )
+    const lastAttempt = attemptByEmail[email] || 0
+    const globalReadyAt = lastAutoSwitchAt > 0 ? lastAutoSwitchAt + globalSwitchCooldownMs : 0
+    const acctReadyAt = lastAttempt > 0 ? lastAttempt + crossAccountCooldownMs : 0
+    const snoozeReadyAt = snoozeUntilByEmail[email] || 0
+    const switchReadyAt = Math.max(globalReadyAt, acctReadyAt, snoozeReadyAt)
+
+    if (pendingExtSet.has(email)) {
+      if (now >= switchReadyAt) {
+        candidates.push({
+          email,
+          isCrossAccount: true,
+          dueNow: true,
+          runAt: now + 15_000,
+          reason: 'external_reset_check',
+          resetsAt: weekly?.resetsAt ?? null,
+        })
+      } else {
+        candidates.push({
+          email,
+          isCrossAccount: true,
+          dueNow: false,
+          runAt: Math.max(now + 60_000, switchReadyAt),
+          reason: 'external_reset_check',
+          resetsAt: weekly?.resetsAt ?? null,
+        })
+      }
+      continue
+    }
+
+    if (!weekly) continue
+    const isUnstarted = weekly.resetsAt === null && weekly.remainingPercent >= 100
+    const isExpired = weekly.resetsAt !== null && weekly.resetsAt <= now
+
+    if (isUnstarted || isExpired) {
+      const targetAt = Math.max(
+        switchReadyAt,
+        weekly.resetsAt !== null ? weekly.resetsAt + afterResetDelayMs : 0,
+      )
+      if (now >= targetAt) {
+        candidates.push({
+          email,
+          isCrossAccount: true,
+          dueNow: true,
+          runAt: now + 1500,
+          reason: isUnstarted ? 'unstarted' : 'expired',
+          resetsAt: weekly.resetsAt,
+        })
+      } else {
+        candidates.push({
+          email,
+          isCrossAccount: true,
+          dueNow: false,
+          runAt: targetAt,
+          reason: isUnstarted ? 'unstarted' : 'expired',
+          resetsAt: weekly.resetsAt,
+        })
+      }
+    } else if (weekly.resetsAt && weekly.resetsAt > now) {
+      candidates.push({
+        email,
+        isCrossAccount: true,
+        dueNow: false,
+        runAt: Math.max(switchReadyAt, weekly.resetsAt + afterResetDelayMs),
+        reason: 'scheduled',
+        resetsAt: weekly.resetsAt,
+      })
+    }
+  }
+
+  if (!candidates.length) return null
+  candidates.sort((a, b) => {
+    if (a.runAt !== b.runAt) return a.runAt - b.runAt
+    // Tie-break in favor of active account (no switch)
+    if (a.isCrossAccount !== b.isCrossAccount) return a.isCrossAccount ? 1 : -1
+    return a.email.localeCompare(b.email)
+  })
+  return candidates[0]
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
